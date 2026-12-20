@@ -12,7 +12,7 @@ Exporters: SAM3-Edge (https://github.com/tuan2k33/SAM3-Edge).
 |---|---|---|
 | Engine | class mode `baked`: classes fixed in the engine, one engine per class set | class mode `text`: classes are runtime inputs, one engine pair for any classes |
 | Config | `configs/baked.txt` | `configs/text.txt` |
-| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder re-encodes the new classes and `set()` returns at once, but `nvinfer` reloads the engine 11-15 s later (measured over RTSP) and the stream stalls meanwhile; a fix is in progress |
+| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder re-encodes the new classes and the next batch uses them, no engine reload and no stall (needs the patched `nvinfer` that `setup/trt11.sh` builds) |
 | Limits | cost grows with the number of classes in the engine | up to `k_max` different classes over all cameras, up to `max_batch` cameras |
 
 ## Quick start
@@ -25,7 +25,7 @@ source setup/env.sh          # in every shell that runs a pipeline
 
 Python needs `tensorrt`, `numpy`, `cuda-python`, `pyyaml` and `tokenizers` + `huggingface_hub` (for `run_text.py`); `pyservicemaker` comes from DeepStream (`setup/env.sh` puts the build of `setup/trt11.sh` on `PYTHONPATH`). Also needed: `ffmpeg`.
 
-`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parser. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. In short: `nvinfer` and its logger are recompiled against TensorRT 11 (the build-an-engine code TensorRT 11 removed is skipped), the closed tracker is pointed at TensorRT 11 with a symlink, NVIDIA's `libnvv4l2.so` stands in for the system `libv4l2` without root, and the `pyservicemaker` binding is patched for pybind11 on Python 3.14.
+`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it; one built before the live text-update patch is reported as outdated and needs that rebuild); it always rebuilds the parser. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. In short: `nvinfer` and its logger are recompiled against TensorRT 11 (the build-an-engine code TensorRT 11 removed is skipped), the closed tracker is pointed at TensorRT 11 with a symlink, NVIDIA's `libnvv4l2.so` stands in for the system `libv4l2` without root, and the `pyservicemaker` binding is patched for pybind11 on Python 3.14.
 
 **A stock DeepStream install** (`/opt/nvidia/deepstream/deepstream`, its own TensorRT 10 and Python 3.12) also works: build the engines on that machine (an engine only loads in the TensorRT version that built it) and build the parser yourself:
 
@@ -79,7 +79,7 @@ run_baked.py
     -> PerCameraFilter (each camera's own classes) -> tiler -> nvdsosd -> nvv4l2h264enc -> mp4
 ```
 
-**text.** The classes are runtime inputs: `text_encoder.py` runs the manifest's text-encoder engine with its tokenizer from Python, and the parser library copies the features into the image engine's extra inputs each time `nvinfer` (re)loads its context. Every frame is scored against the union of all cameras' classes (at most `k_max`) and each camera keeps its own. A change rewrites the features and reloads the context; the engine never changes.
+**text.** The classes are runtime inputs: `text_encoder.py` runs the manifest's text-encoder engine with its tokenizer from Python, and the parser library copies the features into the image engine's extra inputs when `nvinfer` loads its context. Every frame is scored against the union of all cameras' classes (at most `k_max`) and each camera keeps its own. A change writes a new numbered snapshot; the patched `nvinfer` (`setup/patch_nvdsinfer_inputs.py`) asks the parser before every batch whether there is one and copies it into the engine's input buffers on its inference stream, so batches already queued keep the old classes and later ones get the new. The parser tags each detection's class id with the snapshot number, which is how the labels switch exactly when the detections come from the new features. The engine is never reloaded. `run_text.py` refuses to start with an `nvinfer` built without the patch; rebuild it once with `OVD_REBUILD=1 bash setup/trt11.sh`.
 
 ```
 run_text.py
@@ -176,7 +176,7 @@ deepstream-ovd/
 ├── text_encoder.py   # text-encoder engine + Hugging Face tokenizer, writes the class features for the parser
 ├── configs/          # baked.txt, text.txt, tracker.yml (NvSORT)
 ├── parser/           # ovd_parser.cpp (nvinfer parser + input-layer loader), test_parser.cpp, stub/ (header stand-in for the test)
-├── setup/            # trt11.sh (DeepStream 9.2 for TensorRT 11 + Python 3.14), env.sh, the two patch scripts
+├── setup/            # trt11.sh (DeepStream 9.2 for TensorRT 11 + Python 3.14), env.sh, the patch scripts
 ├── test/             # rtsp_serve.py: fake RTSP cameras
 └── output/           # videos, nvinfer configs (not in git)
 ```

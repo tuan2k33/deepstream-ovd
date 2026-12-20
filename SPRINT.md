@@ -3,13 +3,13 @@
 ## Doing
 - 2026-12-20: split from SAM3-Edge (history kept); pipelines read `manifest.json` (contract `ovd/1`), parser and text encoder are model-neutral, `run_baked.py` never builds an engine, masks are drawn.
 - 2026-12-20: both pipelines checked over fake RTSP (2 cameras) on the rebuilt SAM3 engines: per-camera filtering, boxes, labels and masks right; `baked` class change applied at once; `text` change applied only after the engine reload (stream stalls). Parser test passes.
-- Work in progress, uncommitted: no reload on a `text` change. `setup/patch_nvdsinfer_inputs.py` lets the parser refresh the text inputs before each batch (`NvDsInferUpdateInputLayers`), with a generation number in the class id (`CLASS_STRIDE`, `GEN_MOD` in `run_text.py`) so labels follow the features. Touches `parser/ovd_parser.cpp`, `parser/test_parser.cpp`, `text_encoder.py`, `run_text.py`; not yet built into `setup/trt11.sh` or tested over RTSP.
+- 2026-12-20: code done for a `text` change without reload (`setup/patch_nvdsinfer_inputs.py` wired into `setup/trt11.sh`, `NvDsInferUpdateInputLayers` in the parser, generation tag in the class id, `run_text.py` refuses an unpatched `nvinfer`). Parser unit test passes and the patch compiles (`-fsyntax-only`). Not built, not run on GPU.
 
 ## Decisions for the user
 - When to make the repo public.
 
 ## Next
-- Live `text` change over RTSP: `set()` returns in 0.02 s but `nvinfer` reloads the 968 MB engine 11-15 s later while the stream stalls, and until then the new labels sit on the old features (people labelled `cow`). Fix in progress (see Doing): update the inputs without a reload.
+- Rebuild `nvdsinfer` with `OVD_REBUILD=1 bash setup/trt11.sh` (needs the user's OK; shared `~/.dev/deepstream`), then test `run_text.py` on a file and on fake RTSP: edit `configs/text.txt` while running and time config edit -> first relabelled frame (expect well under 1 s, no stall; the old reload took 11-15 s). Check labels switch with the detections (no `cow` on people) and that two quick edits in a row both land.
 - A second exporter on the contract (Grounding DINO, its own `<Model>-Edge` repo) to prove it is model-neutral. YOLOE dropped (AGPL-3.0).
 - Real cameras; TensorRT 11.5 rebuild of `setup/trt11.sh` from scratch (the shared build was made against 11.4 headers and runs on 11.5).
 
