@@ -2,15 +2,17 @@
 
 Multi-camera DeepStream pipelines for open-vocabulary detection and segmentation models (SAM3, Grounding DINO, ...) exported to one engine contract.
 
-An exporter (for SAM3: [SAM3-Edge](https://github.com/tuan2k33/SAM3-Edge)) writes TensorRT engines plus a `manifest.json` that follows the engine contract `ovd/1` below (this README is its canonical definition). The pipelines here read only that manifest: they do not know which model built the engine. They read RTSP or `file://` sources, run one shared `nvinfer` + NvSORT tracker, draw boxes and instance masks, and write an annotated H264 mp4 to `output/`. Both reload the classes while running when you edit their config file.
+An exporter writes TensorRT engines plus a `manifest.json` that follows the engine contract `ovd/1` below (this README is its canonical definition). The pipelines here read only that manifest: they do not know which model built the engine. They read RTSP or `file://` sources, run one shared `nvinfer` + NvSORT tracker, draw boxes and instance masks, and write an annotated H264 mp4 to `output/`. Both reload the classes while running when you edit their config file.
 
-**Tested on:** DeepStream 9.2 + pyservicemaker, TensorRT 11.5, Python 3.14, CUDA 13, one environment (RTX 3050 Ti 4 GB, WSL2), with SAM3 engines from SAM3-Edge, on file sources. DeepStream 9.2 is released for TensorRT 10.16 + Python 3.12: `setup/trt11.sh` rebuilds the parts that depend on those versions (no sudo).
+Exporters: SAM3-Edge (https://github.com/tuan2k33/SAM3-Edge).
+
+**Tested on:** DeepStream 9.2 + pyservicemaker, TensorRT 11.5, Python 3.14, CUDA 13, one environment (RTX 3050 Ti 4 GB, WSL2), with SAM3 engines, on file sources and on fake RTSP sources (`rtspt://`). DeepStream 9.2 is released for TensorRT 10.16 + Python 3.12: `setup/trt11.sh` rebuilds the parts that depend on those versions (no sudo).
 
 | | `run_baked.py` | `run_text.py` |
 |---|---|---|
 | Engine | class mode `baked`: classes fixed in the engine, one engine per class set | class mode `text`: classes are runtime inputs, one engine pair for any classes |
 | Config | `configs/baked.txt` | `configs/text.txt` |
-| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder re-encodes the new classes and `nvinfer` reloads them (well under a second) |
+| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder re-encodes the new classes and `set()` returns at once, but `nvinfer` reloads the engine 11-15 s later (measured over RTSP) and the stream stalls meanwhile; a fix is in progress |
 | Limits | cost grows with the number of classes in the engine | up to `k_max` different classes over all cameras, up to `max_batch` cameras |
 
 ## Quick start
@@ -21,9 +23,9 @@ source setup/env.sh          # in every shell that runs a pipeline
 .venv/bin/python run_baked.py          # or run_text.py; edit configs/baked.txt or configs/text.txt first
 ```
 
-Python needs `tensorrt`, `numpy`, `cuda-python` and `tokenizers` + `huggingface_hub` (for `run_text.py`); `pyservicemaker` comes from DeepStream (`setup/env.sh` puts the build of `setup/trt11.sh` on `PYTHONPATH`). Also needed: `ffmpeg`.
+Python needs `tensorrt`, `numpy`, `cuda-python`, `pyyaml` and `tokenizers` + `huggingface_hub` (for `run_text.py`); `pyservicemaker` comes from DeepStream (`setup/env.sh` puts the build of `setup/trt11.sh` on `PYTHONPATH`). Also needed: `ffmpeg`.
 
-`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parser. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. Why each step is needed: SAM3-Edge [`research/NOTES.md`](https://github.com/tuan2k33/SAM3-Edge/blob/main/research/NOTES.md), section 3.
+`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parser. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. In short: `nvinfer` and its logger are recompiled against TensorRT 11 (the build-an-engine code TensorRT 11 removed is skipped), the closed tracker is pointed at TensorRT 11 with a symlink, NVIDIA's `libnvv4l2.so` stands in for the system `libv4l2` without root, and the `pyservicemaker` binding is patched for pybind11 on Python 3.14.
 
 **A stock DeepStream install** (`/opt/nvidia/deepstream/deepstream`, its own TensorRT 10 and Python 3.12) also works: build the engines on that machine (an engine only loads in the TensorRT version that built it) and build the parser yourself:
 
@@ -99,7 +101,7 @@ urls =
     rtsp://user:pass@192.168.1.11:554
 
 [model]
-engines = ../../SAM3-Edge/weight
+engines = /path/to/engines
 classes = truck, car
 conf = 0.4
 
@@ -132,7 +134,7 @@ prompt = forklift, person
 prompt = spilled liquid on the floor
 
 [model]
-engine = ../../SAM3-Edge/weight/sam3_420_text
+engine = /path/to/engines/sam3_420_text
 conf = 0.3
 
 [pipeline]
@@ -181,7 +183,7 @@ deepstream-ovd/
 
 ## History
 
-Split from [SAM3-Edge](https://github.com/tuan2k33/SAM3-Edge) on 2026-12-20 (its `deepstream/` folder, with history). Since then: engines are found through `manifest.json` (contract `ovd/1`) instead of SAM3-Edge's export configs; the parser and the text encoder are model-neutral; `run_baked.py` uses only engines that already exist; instance masks are drawn (`output-instance-mask=1`, masks at least 2 x 2), and objects a camera did not ask for draw no mask either. SAM3-Edge's modes are now named after the class modes (`baked`, `text`; engine folders `sam3_{imgsz}_baked_{classes}`, `sam3_{imgsz}_text`).
+Split from SAM3-Edge on 2026-12-20.
 
 ## AI Disclosure
 

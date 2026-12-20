@@ -1,19 +1,19 @@
-# CLAUDE.md
-
 @README.md
 
-Docs, all English: `README.md` (users), this file (agent rules), `SPRINT.md` (state and plan). Do not add more Markdown files. Why the DeepStream setup looks the way it does (TensorRT 11 patches, the segfault, pybind11): SAM3-Edge `research/NOTES.md` sections 3, 4 and 9.
+# CLAUDE.md
+
+Docs, all English: `README.md` (users), this file (agent rules and traps), `SPRINT.md` (state and plan). Do not add more Markdown files.
 
 ## Environment
 
 - `.venv` (Python 3.14, `mkproj`) is layered on the shared `~/.dev/venv` through `_base_env.pth`: `tensorrt`, `numpy`, `cuda-python`, `tokenizers`, `huggingface_hub`, `pyyaml` come from there; nothing is installed in `.venv` itself. `pyservicemaker` is the build in `~/.dev/deepstream/build/pysm`, put on `PYTHONPATH` by `setup/env.sh` (a `.pth` in `.venv` was blocked by the guard). Run pipelines with `source setup/env.sh && .venv/bin/python run_*.py` from the repo root. Exception: `test/rtsp_serve.py` runs on `/usr/bin/python3`.
-- DeepStream 9.2 is shared in `~/.dev/deepstream` (`OVD_DS_HOME`), already rebuilt for TensorRT 11 (by SAM3-Edge's copy of the script). `setup/trt11.sh` skips that part when it is built; do not force it (`OVD_REBUILD=1`) without the user. The only thing to rebuild after a parser change is `parser/libovd_parser.so` (the `g++` line in `setup/trt11.sh`).
-- Test engines: SAM3-Edge `weight/` (`sam3_420_baked_person`, `sam3_420_baked_car_truck`, `sam3_420_text`, each with `manifest.json`; renamed from `set-classes`/`open-text` on 2026-12-20). Never export or rebuild engines from this repo; that is the exporter's job. An engine only loads in the TensorRT version that built it.
+- DeepStream 9.2 is shared in `~/.dev/deepstream` (`OVD_DS_HOME`), already rebuilt for TensorRT 11. `setup/trt11.sh` skips that part when it is built; do not force it (`OVD_REBUILD=1`) without the user. The only thing to rebuild after a parser change is `parser/libovd_parser.so` (the `g++` line in `setup/trt11.sh`).
+- Test engines come from the exporter SAM3-Edge (`../SAM3-Edge/weight/`: `sam3_420_baked_person`, `sam3_420_baked_car_truck`, `sam3_420_text`, each with `manifest.json`; renamed from `set-classes`/`open-text` on 2026-12-20). Never export or rebuild engines from this repo; that is the exporter's job. An engine only loads in the TensorRT version that built it.
 - `data` is the shared `~/.dev/data` (only add files). Test videos are built into `output/video/` (COCO val2017 images with people and cars, `ffmpeg`), not into `data/`.
 
 ## Rules
 
-- **Only the contract.** Pipelines read `manifest.json` (`engines.load`) and nothing model-specific: no import of an exporter, no model names in code. This README is the canonical `ovd/1` (SAM3-Edge's README only summarises it and links here); class modes are `baked` and `text` only (`none`/`postprocess` were dropped with SAM3-Edge's prompt-free, no consumer used them). A contract change bumps `ovd/N` and goes into README first.
+- **Only the contract.** Pipelines read `manifest.json` (`engines.load`) and nothing model-specific: no import of an exporter, no model names in code. This README is the canonical `ovd/1`; class modes are `baked` and `text` only (`none`/`postprocess` were dropped, no consumer used them). A contract change bumps `ovd/N` and goes into README first.
 - **No auto-build.** `run_baked.py` uses only engines that exist; with no engine for the union of classes it logs an error and keeps the current engine and filter. Live class changes without a new engine are only for class mode `text`. User decision of 2026-12-20.
 - FP16 engines (`network-mode=2` is ignored for a prebuilt engine, kept for clarity). No FP32 runs.
 - `NvDsInferInitializeInputLayers` is a fixed symbol `nvinfer` finds through `dlsym`; never rename it. It runs once per context (re)load, not per frame: a text change = write the snapshot, then `nvinfer.set({"config-file-path": <same path>})`. Snapshot files are `$OVD_SNAPSHOT_PREFIX<input layer name>.bin` + `meta.txt` (rows, slots); `run_text.py` sets the prefix to `/dev/shm/ovd_<pid>_` and deletes the files at the end.
@@ -21,7 +21,36 @@ Docs, all English: `README.md` (users), this file (agent rules), `SPRINT.md` (st
 - Masks need `output-instance-mask=1` in the nvinfer config (without it no mask is attached and nothing is drawn) and a parser mask of at least 2 x 2 (`nvdsosd` fails with NPP `-57`, `NPP_RECTANGLE_ERROR`, on a 1-pixel side and then draws no mask). Masks appear on inferred frames only; tracker-filled frames carry none. The per-camera filters hide an object by clearing box and label and setting `mask_params.threshold` above 1 (nothing drawn): pyservicemaker cannot remove an object, and nulling `mask_params.data` would leak it (the meta pool frees it only when `data` and `size` are set).
 - After a class change, tracks from before it keep their old class number (and label) for a few seconds: accepted by the user, do not add code for it.
 - The text encoder must stay bit-identical to SAM3's `Sam3Processor` + `text_encoder.engine` for SAM3 engines (checked 2026-12-20 on 7 prompts x many runs: same tokens, same fp16 features). `tokenizers` truncates to `max_len`; the old processor did not truncate (a > 32-token prompt crashed it).
-- Pipeline gotchas (encoder caps `NV12` before `nvv4l2h264enc`, `idrinterval`, NvSORT `probationAge`/`minTrackerConfidence` at high `interval`, `live-source` only for non-file sources, `DS_NVBUF_MEMTYPE=1` on WSL2, `set_bg_clr = 0` to hide a label): SAM3-Edge `research/NOTES.md` section 9. Keep them.
+
+## DeepStream 9.2 on TensorRT 11 + Python 3.14: why `setup/` looks like this
+
+The requirement was one environment, no sudo, no second TensorRT or Python. DeepStream 9.2 is released for Ubuntu 24.04, TensorRT 10.16, CUDA 13.2, Python 3.12; the dev machine has Ubuntu 26.04, GStreamer 1.28, TensorRT 11.5, CUDA 13.5, Python 3.14. Only a few files depend on the versions (found with `ldd` and `nm -D --undefined-only`):
+
+- `libnvds_infer.so` (the core of `nvinfer`) and `libnvds_inferlogger.so` use TensorRT's C++ objects, whose layout changed between 10 and 11: recompiled from the SDK sources (`sources/libs/`). The stock libraries stay next to the new ones as `*.trt10`.
+- The closed tracker `libnvds_nvmultiobjecttracker.so` only imports three C entry points (`createInferBuilder_INTERNAL`, `createInferRuntime_INTERNAL`, `createNvOnnxParser_INTERNAL`) that TensorRT 11 still has, and NvSORT never calls them: the symlinks `libnvinfer*.so.10 -> .so.11` in `shim/` are enough.
+- No `install.sh` (needs root): its main job is replacing the system `libv4l2.so.0` with NVIDIA's `libnvv4l2.so`, which the `nvv4l2` decoder and encoder go through (without it: `libv4l2: error getting capabilities: Inappropriate ioctl for device`). The `shim/` symlink at the front of `LD_LIBRARY_PATH` plus `LIBV4L2_PLUGIN_DIR` (found with `strings libnvv4l2.so`) does it. GStreamer 1.28 and CUDA 13.x need nothing.
+- `patch_nvdsinfer.py` wraps 14 blocks of the build-an-engine-from-a-model path (`IInt8Calibrator`, `BuilderFlag::kFP16/kINT8`, `platformHasFastFp16`, `ITensor::setType`, `ILayer::setPrecision`, `kEXPLICIT_BATCH`, about 30 compile errors) in `#if NV_TENSORRT_MAJOR < 11`: TensorRT 11 removed them because precision lives in the model. Loading a prebuilt engine is untouched.
+- Segfault when `nvinfer` starts, if only `libnvds_infer.so` is rebuilt: `initLibNvInferPlugins` made a virtual call on `gTrtLogger`, an object with the wrong layout because `libnvds_inferlogger.so` was still the TensorRT 10 build. Rebuild both. A SIGSEGV handler printed nothing (the crash was in a GStreamer thread); `apt-get download gdb` + `dpkg -x` gives a debugger without root.
+- `pyservicemaker` for Python 3.14: pybind11 2 does not support 3.14, pybind11 3 refuses `keep_alive` on `def_property_readonly`. `patch_pyservicemaker.py` turns the three getters into `py::cpp_function`; one `g++` command builds the binding. `pyservicemaker` imports `yaml`, hence pyyaml.
+- Plugins that do not load here for lack of system libraries and are not used: `nvmultiurisrcbin`, `nvinferserver`, `nvdslogger`, `ucx`.
+
+Bugs found on 2026-11-12, kept for the lessons:
+
+- A change of an engine's I/O types must be run through the real consumer: an fp16 `pixel_values` gave the right boxes in Python and no detections in `nvinfer` (it only writes float32 images; the log said `INPUT kHALF pixel_values`). The engines keep an fp32 image input.
+- `text` with different classes per camera gave wrong labels (people called `dog` on cam0 and `bench` on cam1) because the features were injected per batch row and `nvstreammux` does not keep camera b in row b (inferred from two runs, the batch order was not measured). Hence every row gets the union of all cameras' classes, and `k_max` is the number of different classes over all cameras.
+- `network-mode` in the generated nvinfer config was 1 (INT8): harmless with a prebuilt engine, now 2.
+- A hot-swap watcher whose `except Exception` swallowed a `ValueError` (unpacking 6 values from a function returning 5) never fired: log exceptions in the watcher threads, do not swallow them.
+- Over `rtsp://` (UDP) the fake cameras drop packets on loopback and the picture breaks up; use `rtspt://`.
+
+## Pipeline gotchas
+
+Measured on an RTX 50-series, driver 610.x, DeepStream 9.1; rechecked on RTX 3050 Ti / DeepStream 9.2 (2026-12-20). Keep them.
+
+- **Encoder**: `nvv4l2h264enc`, with a `capsfilter` `video/x-raw(memory:NVMM),format=NV12` immediately before it. Without the explicit format GStreamer negotiates I420 (first in the sink template), the encoder misreads chroma and corrupts the image while the bitstream stays valid (`ffmpeg -v error` reports nothing: only looking at frames catches it). Set `idrinterval` explicitly; `iframeinterval` alone is ignored and leaves too few seek points. `nvh264enc` and `nvcudah264enc` do not work with a DeepStream hardware-decode source on this GPU/driver.
+- **Tracker**: NvSORT is cheaper than NvDCF and tolerates a high `interval`, but its stock `probationAge`/`minTrackerConfidence` assume detection on nearly every frame; at `interval=5` they must be lowered (`probationAge=1`, `minTrackerConfidence` about 0.1, see `configs/tracker.yml`) or tracks never mature and no boxes come out.
+- **Labels**: frames the tracker fills between inferences carry confidence <= 0, so the probes keep the last detection score per track id (otherwise the label flips between `car 0.86` and `car`). Hiding another camera's object also needs `set_bg_clr = 0`: clearing the text leaves its black background box. The per-camera filter sits after the tracker so boxes carry through skipped frames.
+- **Sources and output**: set `live-source` only when some source is not a file (live-stamping files stretches the output and the ffmpeg re-encode drops frames). `DS_NVBUF_MEMTYPE=1` (pinned buffers) is for WSL2, where `nvv4l2decoder` -> `nvstreammux` fails to link with device buffers; leave it unset on Jetson or bare metal. A run killed without EOS leaves an mp4 without `moov`.
+- The parsers read the detection count and layer shapes from the output tensor at runtime, so they stay correct across baked class counts and camera counts without recompiling.
 
 ## Checks
 
