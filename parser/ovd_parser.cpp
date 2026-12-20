@@ -9,7 +9,6 @@
 
 #include "nvdsinfer_custom_impl.h"
 
-static const int   Q               = 200;
 static const float SCORE_THRESHOLD = 0.3f;
 static const float NMS_IOU_THRESH  = 0.6f;
 static const int   MASK_H          = 36;
@@ -142,7 +141,7 @@ static bool parse_det(
 }
 
 extern "C"
-bool NvDsInferParseSAM3Det(
+bool OvdParseBoxes(
     std::vector<NvDsInferLayerInfo> const &outputLayersInfo,
     NvDsInferNetworkInfo              const &networkInfo,
     NvDsInferParseDetectionParams     const &detectionParams,
@@ -151,25 +150,14 @@ bool NvDsInferParseSAM3Det(
     return parse_det(outputLayersInfo, detectionParams, objectList);
 }
 
-CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(NvDsInferParseSAM3Det);
+CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(OvdParseBoxes);
 
-extern "C"
-bool NvDsInferParseSam3OpenDet(
-    std::vector<NvDsInferLayerInfo> const &outputLayersInfo,
-    NvDsInferNetworkInfo              const &networkInfo,
-    NvDsInferParseDetectionParams     const &detectionParams,
-    std::vector<NvDsInferObjectDetectionInfo> &objectList)
-{
-    return parse_det(outputLayersInfo, detectionParams, objectList);
-}
-
-CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(NvDsInferParseSam3OpenDet);
 
 static float *box_mask(const NvDsInferLayerInfo &l, size_t src, int mask_w, int mask_h,
                        float bx, float by, float bw, float bh, int &ow, int &oh)
 {
-    ow = std::max(1, (int)std::ceil(bw * MASK_OVERSAMPLE - 1e-3f));
-    oh = std::max(1, (int)std::ceil(bh * MASK_OVERSAMPLE - 1e-3f));
+    ow = std::max(2, (int)std::ceil(bw * MASK_OVERSAMPLE - 1e-3f));
+    oh = std::max(2, (int)std::ceil(bh * MASK_OVERSAMPLE - 1e-3f));
     float *out = (float *)std::malloc((size_t)ow * oh * sizeof(float));
     if (!out) return nullptr;
     std::vector<int>   x0(ow), x1(ow);
@@ -197,7 +185,7 @@ static float *box_mask(const NvDsInferLayerInfo &l, size_t src, int mask_w, int 
 }
 
 extern "C"
-bool NvDsInferParseSAM3Full(
+bool OvdParseBoxesMasks(
     std::vector<NvDsInferLayerInfo> const &outputLayersInfo,
     NvDsInferNetworkInfo              const &networkInfo,
     NvDsInferParseDetectionParams     const &detectionParams,
@@ -255,7 +243,7 @@ bool NvDsInferParseSAM3Full(
     return true;
 }
 
-CHECK_CUSTOM_INSTANCE_MASK_PARSE_FUNC_PROTOTYPE(NvDsInferParseSAM3Full);
+CHECK_CUSTOM_INSTANCE_MASK_PARSE_FUNC_PROTOTYPE(OvdParseBoxesMasks);
 
 static size_t elemSize(NvDsInferDataType t)
 {
@@ -273,11 +261,14 @@ extern "C" bool NvDsInferInitializeInputLayers(
     NvDsInferNetworkInfo const &networkInfo,
     unsigned int maxBatchSize)
 {
+    const char *env = std::getenv("OVD_SNAPSHOT_PREFIX");
+    std::string prefix = env && *env ? env : "/dev/shm/ovd_";
     unsigned int fileRows = 0, fileSlots = 0;
-    FILE *mf = fopen("/dev/shm/sam3open_text_meta.txt", "r");
+    std::string meta = prefix + "meta.txt";
+    FILE *mf = fopen(meta.c_str(), "r");
     if (!mf || fscanf(mf, "%u %u", &fileRows, &fileSlots) != 2) {
         if (mf) fclose(mf);
-        printf("[SAM3Open] MISSING/bad /dev/shm/sam3open_text_meta.txt (write it before pipeline.start())\n");
+        printf("[ovd] MISSING/bad %s (write it before pipeline.start())\n", meta.c_str());
         return false;
     }
     fclose(mf);
@@ -286,34 +277,34 @@ extern "C" bool NvDsInferInitializeInputLayers(
         size_t es = elemSize(layer.dataType);
         int slots = layer.inferDims.numDims > 0 ? layer.inferDims.d[0] : 0;
         if (slots <= 0) {
-            printf("[SAM3Open] layer %s has unresolved slot dim (d[0]=%d)\n", layer.layerName, slots);
+            printf("[ovd] layer %s has unresolved slot dim (d[0]=%d)\n", layer.layerName, slots);
             return false;
         }
         size_t slotBytes = layer.inferDims.numElements * es / slots;
         size_t rowBytes = slotBytes * slots;
         size_t fileRowBytes = slotBytes * fileSlots;
-        std::string path = std::string("/dev/shm/sam3open_") + layer.layerName + ".bin";
+        std::string path = prefix + layer.layerName + ".bin";
 
         FILE *f = fopen(path.c_str(), "rb");
         if (!f) {
-            printf("[SAM3Open] MISSING snapshot %s (write it before pipeline.start())\n", path.c_str());
+            printf("[ovd] MISSING snapshot %s (write it before pipeline.start())\n", path.c_str());
             return false;
         }
         std::vector<char> src(fileRowBytes * fileRows);
         size_t rd = fread(src.data(), 1, src.size(), f);
         fclose(f);
         if (rd != src.size()) {
-            printf("[SAM3Open] SHORT read %s: %zu/%zu bytes\n", path.c_str(), rd, src.size());
+            printf("[ovd] SHORT read %s: %zu/%zu bytes\n", path.c_str(), rd, src.size());
             return false;
         }
         char *dst = (char *)layer.buffer;
         memset(dst, 0, rowBytes * maxBatchSize);
         size_t copySlots = std::min((size_t)slots, (size_t)fileSlots);
         if ((size_t)slots < fileSlots)
-            printf("[SAM3Open] WARNING: engine has %d class slots < snapshot K_MAX=%u, extra classes are dropped\n", slots, fileSlots);
+            printf("[ovd] WARNING: engine has %d class slots < snapshot K_MAX=%u, extra classes are dropped\n", slots, fileSlots);
         for (unsigned int r = 0; r < maxBatchSize && r < fileRows; ++r)
             memcpy(dst + r * rowBytes, src.data() + r * fileRowBytes, copySlots * slotBytes);
-        printf("[SAM3Open] loaded %s: %u rows x %d slots x %zu bytes (file: %u slots)\n",
+        printf("[ovd] loaded %s: %u rows x %d slots x %zu bytes (file: %u slots)\n",
                layer.layerName, maxBatchSize, slots, slotBytes, fileSlots);
     }
     fflush(stdout);

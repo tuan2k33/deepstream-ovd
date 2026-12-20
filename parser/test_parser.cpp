@@ -1,7 +1,7 @@
 #include <cassert>
 #include <cstdio>
 
-#include "../nvdsparsebbox_sam3.cpp"
+#include "ovd_parser.cpp"
 
 static uint16_t to_half(float f)
 {
@@ -27,20 +27,18 @@ int main()
         std::vector<NvDsInferLayerInfo> out = {half ? layer("detections", HALF, det16, 4, 6, 1) : layer("detections", FLOAT, det, 4, 6, 1)};
         out[0].inferDims.numDims = 2;
         std::vector<NvDsInferObjectDetectionInfo> objs;
-        assert(NvDsInferParseSAM3Det(out, net, params, objs));
+        assert(OvdParseBoxes(out, net, params, objs));
         assert(objs.size() == 2);
         assert(objs[0].classId == 0 && std::abs(objs[0].detectionConfidence - 0.9f) < 2e-3f && std::abs(objs[0].left - 10) < 0.1f);
         assert(objs[1].classId == 1);
-        std::vector<NvDsInferObjectDetectionInfo> objs2;
-        assert(NvDsInferParseSam3OpenDet(out, net, params, objs2) && objs2.size() == objs.size());
 
         NvDsInferParseDetectionParams strict = {2, {}, {0.3f, 0.95f}};
         objs.clear();
-        assert(NvDsInferParseSAM3Det(out, net, strict, objs) && objs.size() == 1 && objs[0].classId == 0);
+        assert(OvdParseBoxes(out, net, strict, objs) && objs.size() == 1 && objs[0].classId == 0);
 
         std::vector<NvDsInferLayerInfo> both = {out[0], half ? layer("masks", HALF, mask16, 4, 4, 4) : layer("masks", FLOAT, mask, 4, 4, 4)};
         std::vector<NvDsInferInstanceMaskInfo> inst;
-        assert(NvDsInferParseSAM3Full(both, net, params, inst) && inst.size() == 2);
+        assert(OvdParseBoxesMasks(both, net, params, inst) && inst.size() == 2);
         auto near = [](float a, float b) { return std::abs(a - b) < 3e-3f; };
         const float u0[4] = {0.1f, 0.5f, 0.9f, 1.3f};
         assert(inst[0].mask && inst[0].mask_width == 4 && inst[0].mask_height == 4 && inst[0].mask_size == 16 * sizeof(float));
@@ -50,5 +48,15 @@ int main()
         for (int r = 0; r < 3; ++r) for (int c = 0; c < 8; ++c) assert(near(inst[1].mask[r * 8 + c], 2 + 0.1f * u2[c] + 0.01f * v2[r]));
         for (auto &o : inst) std::free(o.mask);
     }
-    std::puts("parser tests passed (float32 and float16)");
+
+    setenv("OVD_SNAPSHOT_PREFIX", "output/test_snapshot_", 1);
+    FILE *f = fopen("output/test_snapshot_meta.txt", "w"); fputs("2 3\n", f); fclose(f);
+    uint8_t file[2][3][4]; for (int r = 0; r < 2; ++r) for (int k = 0; k < 3; ++k) for (int t = 0; t < 4; ++t) file[r][k][t] = 100 * r + 10 * k + t;
+    f = fopen("output/test_snapshot_text_mask.bin", "wb"); fwrite(file, 1, sizeof(file), f); fclose(f);
+    uint8_t buf[2][2][4];
+    std::vector<NvDsInferLayerInfo> in = {{UINT8, {2, {2, 4}, 8}, "text_mask", buf}};
+    assert(NvDsInferInitializeInputLayers(in, net, 2));
+    for (int r = 0; r < 2; ++r) for (int k = 0; k < 2; ++k) for (int t = 0; t < 4; ++t) assert(buf[r][k][t] == 100 * r + 10 * k + t);
+    std::remove("output/test_snapshot_meta.txt"); std::remove("output/test_snapshot_text_mask.bin");
+    std::puts("parser tests passed (float32 and float16, snapshot input layers)");
 }
