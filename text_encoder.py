@@ -1,98 +1,106 @@
-"""
-Text-encoder + non-image-input-snapshot helper for the open-text + DeepStream
-pipeline (ds9_open_text.py).
-
-Runs the open-text engine folder's text_encoder.engine directly via TensorRT --
-NOT through nvinfer, which only ever runs the vision decoder. The text
-encoder runs once per unique prompt (cached), here in Python, and the
-result is written into two flat snapshot files that
-nvdsparsebbox_sam3.cpp's NvDsInferInitializeInputLayers reads at every
-nvinfer context (re)load:
-
-    /dev/shm/sam3open_text_features.bin   MAX_SOURCES x K_MAX x 32 x 256  float16
-    /dev/shm/sam3open_text_mask.bin       MAX_SOURCES x K_MAX x 32        uint8
-
-Every row holds the same K slots: slot k = the k-th class of the union of all cameras' classes (a camera's
-prompt is a comma-separated class list; the pipeline keeps each camera's own classes by cls_id). Unused slots
-stay zero: a slot whose mask is all zero scores 0 inside the graph, so it never produces detections.
-
-MAX_SOURCES and K_MAX are vision_decoder.engine's max optimization-profile
-batch and class slots: ds9_open_text.py sets both from the export config
-(max_batch, k_max); the values below are only the defaults of configs/open_text.txt.
-"""
+import json
 import os
 
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 import numpy as np
-import torch
 import tensorrt as trt
+from cuda.bindings import runtime as cudart
+from tokenizers import Tokenizer
 
 
-MAX_SOURCES = 4
-K_MAX = 5
-CTX_LEN = 32
-FEAT_DIM = 256
+def _ck(ret):
+    err, *rest = ret if isinstance(ret, tuple) else (ret,)
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"CUDA: {err}")
+    return rest[0] if len(rest) == 1 else rest
 
 
-SNAPSHOT_FEATURES = "/dev/shm/sam3open_text_features.bin"
-SNAPSHOT_MASK = "/dev/shm/sam3open_text_mask.bin"
-SNAPSHOT_META = "/dev/shm/sam3open_text_meta.txt"
+def _tokenizer_file(name, filename):
+    if os.path.isdir(name):
+        path = os.path.join(name, filename)
+        return path if os.path.exists(path) else None
+    from huggingface_hub import hf_hub_download
+    try:
+        return hf_hub_download(name, filename)
+    except Exception:
+        return None
+
+
+def load_tokenizer(name, max_len):
+    tok = Tokenizer.from_file(_tokenizer_file(name, "tokenizer.json"))
+    pad = None
+    for cfg in ("tokenizer_config.json", "special_tokens_map.json"):
+        path = _tokenizer_file(name, cfg)
+        if path:
+            pad = json.load(open(path)).get("pad_token")
+            if pad:
+                break
+    pad = pad.get("content") if isinstance(pad, dict) else pad
+    pad_id = tok.token_to_id(pad) if pad else 0
+    tok.enable_padding(length=max_len, pad_id=pad_id, pad_token=pad or "")
+    tok.enable_truncation(max_len)
+    return tok
 
 
 class TextEncoder:
-    """Loads text_encoder.engine once, encodes prompt strings on demand."""
-
-    def __init__(self, engine_path):
-        from transformers.models.sam3 import Sam3Processor
-        self.processor = Sam3Processor.from_pretrained("facebook/sam3")
-        logger = trt.Logger(trt.Logger.ERROR)
-        self.engine = trt.Runtime(logger).deserialize_cuda_engine(open(engine_path, "rb").read())
+    def __init__(self, m):
+        c = m["classes"]
+        te = c["text_encoder"]
+        self.max_len, self.dim, self.k_max, self.rows = c["max_len"], c["dim"], c["k_max"], m["max_batch"]
+        self.names = te["inputs"]["ids"], te["inputs"]["mask"], te["outputs"]["features"], te["outputs"]["mask"]
+        self.slot_inputs = c["inputs"]["features"], c["inputs"]["mask"]
+        self.tokenizer = load_tokenizer(te["tokenizer"], self.max_len)
+        path = os.path.join(m["folder"], te["engine"])
+        self.engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(open(path, "rb").read())
+        assert self.engine is not None, f"{path} does not load in TensorRT {trt.__version__}"
         self.ctx = self.engine.create_execution_context()
+        self.dtypes = [np.dtype(trt.nptype(self.engine.get_tensor_dtype(n))) for n in self.names]
+        self.stream = _ck(cudart.cudaStreamCreate())
+        shapes = [(1, self.max_len)] * 2 + [(1, self.max_len, self.dim), (1, self.max_len)]
+        self.host = [np.zeros(s, d) for s, d in zip(shapes, self.dtypes)]
+        self.dev = [_ck(cudart.cudaMalloc(h.nbytes)) for h in self.host]
+        for n, s, p in zip(self.names, shapes, self.dev):
+            if self.engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT:
+                self.ctx.set_input_shape(n, s)
+            self.ctx.set_tensor_address(n, p)
         self._cache = {}
 
-    def encode(self, prompt: str):
-        """Returns (text_features[32,256] float16, text_mask[32] uint8) numpy arrays."""
-        if prompt in self._cache:
-            return self._cache[prompt]
-        tok = self.processor(text=prompt, return_tensors="pt")
-        ids = tok["input_ids"].cuda()
-        mask = tok["attention_mask"].cuda()
-        self.ctx.set_input_shape("input_ids", ids.shape)
-        self.ctx.set_input_shape("attention_mask", mask.shape)
-        self.ctx.set_tensor_address("input_ids", ids.data_ptr())
-        self.ctx.set_tensor_address("attention_mask", mask.data_ptr())
-        feat = torch.zeros((1, CTX_LEN, FEAT_DIM), dtype=torch.float16, device="cuda")
-        tmask = torch.zeros((1, CTX_LEN), dtype=torch.uint8, device="cuda")
-        self.ctx.set_tensor_address("text_features", feat.data_ptr())
-        self.ctx.set_tensor_address("text_mask", tmask.data_ptr())
-        stream = torch.cuda.Stream()
-        self.ctx.execute_async_v3(stream_handle=stream.cuda_stream)
-        stream.synchronize()
-        out = (feat[0].cpu().numpy(), tmask[0].cpu().numpy().astype(np.uint8))
-        self._cache[prompt] = out
+    def tokens(self, text):
+        enc = self.tokenizer.encode(text)
+        return np.array([enc.ids], np.int64), np.array([enc.attention_mask], np.int64)
+
+    def encode(self, text):
+        if text in self._cache:
+            return self._cache[text]
+        ids, mask = self.tokens(text)
+        H2D, D2H = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice, cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost
+        for i, a in enumerate((ids, mask)):
+            self.host[i][...] = a.astype(self.dtypes[i])
+            _ck(cudart.cudaMemcpyAsync(self.dev[i], self.host[i].ctypes.data, self.host[i].nbytes, H2D, self.stream))
+        assert self.ctx.execute_async_v3(stream_handle=int(self.stream))
+        for i in (2, 3):
+            _ck(cudart.cudaMemcpyAsync(self.host[i].ctypes.data, self.dev[i], self.host[i].nbytes, D2H, self.stream))
+        _ck(cudart.cudaStreamSynchronize(self.stream))
+        out = self.host[2][0].copy(), self.host[3][0].astype(np.uint8)
+        self._cache[text] = out
         return out
 
+    def write_snapshot(self, classes, prefix):
+        assert len(classes) <= self.k_max, f"{len(classes)} classes > k_max {self.k_max}"
+        feat = np.zeros((self.rows, self.k_max, self.max_len, self.dim), self.dtypes[2])
+        mask = np.zeros((self.rows, self.k_max, self.max_len), np.uint8)
+        for k, cls in enumerate(classes):
+            feat[:, k], mask[:, k] = self.encode(cls)
+        feat.tofile(prefix + self.slot_inputs[0] + ".bin")
+        mask.tofile(prefix + self.slot_inputs[1] + ".bin")
+        with open(prefix + "meta.txt", "w") as f:
+            f.write(f"{self.rows} {self.k_max}\n")
 
-def split_classes(prompt: str):
-    """'car, truck' -> ['car', 'truck'] (empty items dropped, order kept)."""
-    return [c.strip() for c in prompt.split(",") if c.strip()]
+    def files(self, prefix):
+        return [prefix + n + ".bin" for n in self.slot_inputs] + [prefix + "meta.txt"]
 
-
-def union_classes(camera_classes: dict):
-    """Every class any camera asks for, once, in first-seen order: the list every batch row is scored against."""
-    return list(dict.fromkeys(c for cam in sorted(camera_classes) for c in camera_classes[cam]))
-
-
-def write_snapshot(encoder: TextEncoder, classes: list):
-    """classes: the union of every camera's classes (at most K_MAX). Every row gets the same K slots: nvstreammux does not keep
-    camera b in batch row b, so a per-row prompt scored cameras against each other's classes; the pipeline filters by camera afterwards.
-    Files must be fully written BEFORE the nvinfer context that reads them is (re)loaded -- the caller triggers that load/reload AFTER this
-    returns (pipeline.start() the first time, nvinfer.set({"config-file-path": ...}) on later prompt changes)."""
-    assert len(classes) <= K_MAX, f"{len(classes)} classes > K_MAX={K_MAX}"
-    feat_full = np.zeros((MAX_SOURCES, K_MAX, CTX_LEN, FEAT_DIM), dtype=np.float16)
-    mask_full = np.zeros((MAX_SOURCES, K_MAX, CTX_LEN), dtype=np.uint8)
-    for k, cls in enumerate(classes):
-        feat_full[:, k], mask_full[:, k] = encoder.encode(cls)
-    feat_full.tofile(SNAPSHOT_FEATURES)
-    mask_full.tofile(SNAPSHOT_MASK)
-    with open(SNAPSHOT_META, "w") as f:
-        f.write(f"{MAX_SOURCES} {K_MAX}\n")
+    def close(self):
+        for p in self.dev:
+            cudart.cudaFree(p)
+        cudart.cudaStreamDestroy(self.stream)
