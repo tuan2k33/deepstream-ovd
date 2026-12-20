@@ -10,7 +10,7 @@ prompt = bus, truck
 prompt = car, person
 
 [model]
-engine = ../../SAM3-Edge/weight/sam3_420_open-text
+engine = ../../SAM3-Edge/weight/sam3_420_text
 conf = 0.3
 
 [pipeline]

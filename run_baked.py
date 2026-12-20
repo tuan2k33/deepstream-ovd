@@ -115,7 +115,7 @@ class PerCameraFilter(BatchMetadataOperator):
 
 
 def build_pipeline(sources, width, height, infer_interval, infer_config, flt, output_file):
-    p = Pipeline("ovd-set-classes")
+    p = Pipeline("ovd-baked")
     names = [f"cam{i}" for i in range(len(sources))]
 
     for uri, name in zip(sources, names):
@@ -249,7 +249,7 @@ def main():
     print(f"[ds9] engine: {m['folder']}  labels={labels}  cam->cls_id: {cam_map}")
     infer_config = engines.write_infer_config(m, len(sources), conf, len(labels))
 
-    default_out = f"output/set-classes_{'_'.join(engines.norm(c).replace(' ', '-') for c in union)}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+    default_out = f"output/baked_{'_'.join(engines.norm(c).replace(' ', '-') for c in union)}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
     output_file = str(_HERE / (pcfg["output_file"] or default_out))
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
