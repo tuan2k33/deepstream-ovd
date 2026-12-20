@@ -24,6 +24,7 @@ for lib in nvdsinfer_logger nvdsinfer; do
     sed -i "s|-I *\.\./\.\./\.\./includes|-I $D/sources/includes -I $D/includes|" "$B/build/$lib/Makefile"
 done
 python3 "$ROOT/setup/patch_nvdsinfer.py" "$B/build/nvdsinfer"
+python3 "$ROOT/setup/patch_nvdsinfer_inputs.py" "$B/build/nvdsinfer"
 for lib in nvdsinfer_logger nvdsinfer; do
     so=lib$(echo $lib | sed 's/nvdsinfer_logger/nvds_inferlogger/; s/^nvdsinfer$/nvds_infer/').so
     make -C "$B/build/$lib" CUDA_VER="$CUDA_VER" LIB_INSTALL_DIR="$D/lib/" -j4 > "$B/build/$lib.log" 2>&1 || { tail -20 "$B/build/$lib.log"; exit 1; }
@@ -48,6 +49,7 @@ fi
 g++ -shared -fPIC -O2 -std=c++17 -o "$ROOT/parser/libovd_parser.so" "$ROOT/parser/ovd_parser.cpp" -I"$D/includes" -I/usr/local/cuda/include
 
 cd "$ROOT" && source setup/env.sh
+grep -q NvDsInferUpdateInputLayers "$D/lib/libnvds_infer.so" || { echo "ERROR: $D/lib/libnvds_infer.so lacks the live text-input patch (patch_nvdsinfer_inputs.py): run OVD_REBUILD=1 bash setup/trt11.sh (run_text.py will not start without it)"; exit 1; }
 ldd -r "$D/lib/libnvds_infer.so" "$D/lib/libnvds_nvmultiobjecttracker.so" | grep -E "not found|undefined" && exit 1
 gst-inspect-1.0 nvinfer > /dev/null 2>&1
 "$PY" -c "import pyservicemaker, tensorrt, sys; print('ok: pyservicemaker on Python', sys.version.split()[0], '+ TensorRT', tensorrt.__version__)"

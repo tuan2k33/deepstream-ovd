@@ -86,19 +86,24 @@ class TextEncoder:
         self._cache[text] = out
         return out
 
-    def write_snapshot(self, classes, prefix):
+    def write_snapshot(self, classes, prefix, gen):
         assert len(classes) <= self.k_max, f"{len(classes)} classes > k_max {self.k_max}"
         feat = np.zeros((self.rows, self.k_max, self.max_len, self.dim), self.dtypes[2])
         mask = np.zeros((self.rows, self.k_max, self.max_len), np.uint8)
         for k, cls in enumerate(classes):
             feat[:, k], mask[:, k] = self.encode(cls)
-        feat.tofile(prefix + self.slot_inputs[0] + ".bin")
-        mask.tofile(prefix + self.slot_inputs[1] + ".bin")
-        with open(prefix + "meta.txt", "w") as f:
-            f.write(f"{self.rows} {self.k_max}\n")
-
-    def files(self, prefix):
-        return [prefix + n + ".bin" for n in self.slot_inputs] + [prefix + "meta.txt"]
+        feat.tofile(f"{prefix}g{gen}_{self.slot_inputs[0]}.bin")
+        mask.tofile(f"{prefix}g{gen}_{self.slot_inputs[1]}.bin")
+        tmp = prefix + "meta.txt.tmp"
+        with open(tmp, "w") as f:
+            f.write(f"{self.rows} {self.k_max} {gen}\n")
+        os.replace(tmp, prefix + "meta.txt")
+        for old in (gen - 4,):
+            for n in self.slot_inputs:
+                try:
+                    os.remove(f"{prefix}g{old}_{n}.bin")
+                except FileNotFoundError:
+                    pass
 
     def close(self):
         for p in self.dev:

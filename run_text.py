@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import configparser
+import glob
 import math
 import os
 import signal
@@ -17,6 +18,8 @@ import engines
 from text_encoder import TextEncoder
 
 HIDDEN_MASK_THRESHOLD = 2.0
+CLASS_STRIDE = 16
+GEN_MOD = 8
 TRACKER_LIB = os.environ.get("DS_ROOT", "/opt/nvidia/deepstream/deepstream") + "/lib/libnvds_nvmultiobjecttracker.so"
 CONFIG_PATH = Path(os.environ.get("DS_CONFIG", str(_HERE / "configs" / "text.txt")))
 SNAPSHOT = f"/dev/shm/ovd_{os.getpid()}_"
@@ -40,6 +43,21 @@ def load_engine():
 
 M = load_engine()
 K_MAX, MAX_SOURCES = M["classes"]["k_max"], M["max_batch"]
+if K_MAX > CLASS_STRIDE:
+    sys.exit(f"ERROR: k_max {K_MAX} > {CLASS_STRIDE}, the class id stride of the parser")
+
+
+def nvinfer_live_inputs():
+    lib = Path(os.environ.get("DS_ROOT", "/opt/nvidia/deepstream/deepstream")) / "lib" / "libnvds_infer.so"
+    try:
+        return b"NvDsInferUpdateInputLayers" in lib.read_bytes()
+    except OSError:
+        return False
+
+
+if not nvinfer_live_inputs():
+    sys.exit("ERROR: this DeepStream's libnvds_infer.so lacks the live text-input patch (setup/patch_nvdsinfer_inputs.py), so a prompt change would never reach the engine. "
+             "Rebuild it: OVD_REBUILD=1 bash setup/trt11.sh")
 
 
 def tracker_available():
@@ -90,16 +108,19 @@ class PromptLabeler(BatchMetadataOperator):
         super().__init__()
         self.lock = threading.Lock()
         self.prompts = dict(camera_prompts)
+        self.unions = {0: engines.camera_union(camera_prompts)}
         self.last_conf = {}
 
-    def update(self, camera_prompts):
+    def update(self, camera_prompts, gen=None):
         with self.lock:
             self.prompts = dict(camera_prompts)
+            if gen is not None:
+                self.unions[gen % GEN_MOD] = engines.camera_union(camera_prompts)
 
     def handle_metadata(self, batch_meta):
         with self.lock:
             prompts = self.prompts
-        union = engines.camera_union(prompts)
+            unions = dict(self.unions)
         for frame_meta in batch_meta.frame_items:
             cam = frame_meta.pad_index
             classes = prompts.get(cam, [])
@@ -108,8 +129,9 @@ class PromptLabeler(BatchMetadataOperator):
             confs = []
             for obj in frame_meta.object_items:
                 conf = float(obj.confidence)
-                cls = int(obj.class_id)
-                name = union[cls] if 0 <= cls < len(union) else "?"
+                union = unions.get(int(obj.class_id) // CLASS_STRIDE % GEN_MOD, [])
+                cls = int(obj.class_id) % CLASS_STRIDE
+                name = union[cls] if cls < len(union) else "?"
                 if name not in classes:
                     obj.rect_params.border_width = 0
                     obj.rect_params.has_bg_color = 0
@@ -196,7 +218,7 @@ def build_pipeline(sources, width, height, infer_interval, infer_config, lbl, ou
     return p
 
 
-def watcher_thread(encoder, infer_config, pipeline, lbl, active_prompts_box, stop_event):
+def watcher_thread(encoder, lbl, active_prompts_box, gen_box, stop_event):
     last_mtime = CONFIG_PATH.stat().st_mtime
 
     while not stop_event.is_set():
@@ -221,17 +243,15 @@ def watcher_thread(encoder, infer_config, pipeline, lbl, active_prompts_box, sto
 
         print(f"\n[watcher] config change -> prompts={camera_prompts}", flush=True)
         t0 = time.time()
-        lbl.update(camera_prompts)
         union = engines.camera_union(camera_prompts)
         if union == engines.camera_union(active_prompts_box[0]):
+            lbl.update(camera_prompts)
             active_prompts_box[0] = camera_prompts
             continue
-        encoder.write_snapshot(union, SNAPSHOT)
-        try:
-            pipeline["infer"].set({"config-file-path": infer_config})
-            print(f"[watcher] triggered context reload ({time.time()-t0:.2f}s)", flush=True)
-        except Exception as e:
-            print(f"[watcher] set() RAISED: {e!r}", flush=True)
+        gen_box[0] += 1
+        lbl.update(camera_prompts, gen_box[0])
+        encoder.write_snapshot(union, SNAPSHOT, gen_box[0])
+        print(f"[watcher] snapshot generation {gen_box[0]} written ({time.time()-t0:.2f}s), applied by the next batch", flush=True)
         active_prompts_box[0] = camera_prompts
 
 
@@ -244,8 +264,8 @@ def main():
     print(f"[open] engine: {M['folder']}  k_max={K_MAX}  max_batch={MAX_SOURCES}")
 
     encoder = TextEncoder(M)
-    encoder.write_snapshot(engines.camera_union(camera_prompts), SNAPSHOT)
-    infer_config = engines.write_infer_config(M, len(sources), conf, K_MAX)
+    encoder.write_snapshot(engines.camera_union(camera_prompts), SNAPSHOT, 0)
+    infer_config = engines.write_infer_config(M, len(sources), conf, CLASS_STRIDE * GEN_MOD)
     print(f"[open] snapshot written ({SNAPSHOT}*), infer config: {infer_config}")
 
     default_out = f"output/text_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
@@ -260,6 +280,7 @@ def main():
     stop_called   = threading.Event()
     stop_watcher  = threading.Event()
     active_prompts_box = [camera_prompts]
+    gen_box = [0]
 
     def _run():
         pipeline.start().wait()
@@ -283,7 +304,7 @@ def main():
 
     threading.Thread(target=_run, daemon=True).start()
     watcher = threading.Thread(target=watcher_thread, daemon=True, args=(
-        encoder, infer_config, pipeline, lbl, active_prompts_box, stop_watcher))
+        encoder, lbl, active_prompts_box, gen_box, stop_watcher))
     watcher.start()
 
     t0 = time.time()
@@ -307,9 +328,8 @@ def main():
     threading.Thread(target=_timer, daemon=True).start()
     pipeline_done.wait()
 
-    for f in encoder.files(SNAPSHOT):
-        if os.path.exists(f):
-            os.remove(f)
+    for f in glob.glob(SNAPSHOT + "*"):
+        os.remove(f)
     size_mb = os.path.getsize(output_file) / 1e6 if os.path.exists(output_file) else 0
     print(f"[open] Done → {output_file}  ({size_mb:.1f} MB, {time.time()-t0:.1f}s)")
 

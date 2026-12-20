@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,29 @@ static const float NMS_IOU_THRESH  = 0.6f;
 static const int   MASK_H          = 36;
 static const int   MASK_W          = 36;
 static const float MASK_OVERSAMPLE = 2.0f;
+static const int   CLASS_STRIDE    = 16;
+static const int   GEN_MOD         = 8;
+
+struct LiveState {
+    std::mutex mu;
+    bool text = false;
+    unsigned applied = 0, failed = ~0u;
+    unsigned long long queued = 0, parsed = 0;
+    std::vector<std::pair<unsigned long long, unsigned>> starts;
+};
+static LiveState g_live;
+
+static unsigned frame_generation()
+{
+    std::lock_guard<std::mutex> lk(g_live.mu);
+    if (!g_live.text) return 0;
+    unsigned long long n = g_live.parsed++;
+    size_t keep = 0;
+    for (size_t i = 0; i < g_live.starts.size(); ++i)
+        if (g_live.starts[i].first <= n) keep = i;
+    g_live.starts.erase(g_live.starts.begin(), g_live.starts.begin() + keep);
+    return g_live.starts.front().second;
+}
 
 static float fp16_to_float(uint16_t h)
 {
@@ -122,6 +147,8 @@ static bool parse_det(
         det_layer = &outputLayersInfo[0];
     if (!det_layer) return false;
 
+    unsigned gen_code = frame_generation() % GEN_MOD * CLASS_STRIDE;
+
     int N = det_layer->inferDims.d[0];
     if (N <= 0) return false;
 
@@ -129,7 +156,7 @@ static bool parse_det(
 
     for (const auto &d : dets) {
         NvDsInferObjectDetectionInfo obj = {};
-        obj.classId             = (unsigned int)d.cls_id;
+        obj.classId             = (unsigned int)d.cls_id + gen_code;
         obj.detectionConfidence = d.score;
         obj.left                = d.x1;
         obj.top                 = d.y1;
@@ -208,6 +235,8 @@ bool OvdParseBoxesMasks(
         }
     }
 
+    unsigned gen_code = frame_generation() % GEN_MOD * CLASS_STRIDE;
+
     int N = det_layer->inferDims.d[0];
     if (N <= 0) return false;
 
@@ -221,7 +250,7 @@ bool OvdParseBoxesMasks(
 
     for (const auto &d : dets) {
         NvDsInferInstanceMaskInfo obj = {};
-        obj.classId             = (unsigned int)d.cls_id;
+        obj.classId             = (unsigned int)d.cls_id + gen_code;
         obj.detectionConfidence = d.score;
         obj.left                = d.x1;
         obj.top                 = d.y1;
@@ -256,24 +285,26 @@ static size_t elemSize(NvDsInferDataType t)
     }
 }
 
-extern "C" bool NvDsInferInitializeInputLayers(
-    std::vector<NvDsInferLayerInfo> const &inputLayers,
-    NvDsInferNetworkInfo const &networkInfo,
-    unsigned int maxBatchSize)
+static bool read_meta(const std::string &prefix, unsigned &rows, unsigned &slots, unsigned &gen)
+{
+    FILE *mf = fopen((prefix + "meta.txt").c_str(), "r");
+    if (!mf) return false;
+    bool ok = fscanf(mf, "%u %u %u", &rows, &slots, &gen) == 3;
+    fclose(mf);
+    return ok;
+}
+
+static std::string snapshot_prefix()
 {
     const char *env = std::getenv("OVD_SNAPSHOT_PREFIX");
-    std::string prefix = env && *env ? env : "/dev/shm/ovd_";
-    unsigned int fileRows = 0, fileSlots = 0;
-    std::string meta = prefix + "meta.txt";
-    FILE *mf = fopen(meta.c_str(), "r");
-    if (!mf || fscanf(mf, "%u %u", &fileRows, &fileSlots) != 2) {
-        if (mf) fclose(mf);
-        printf("[ovd] MISSING/bad %s (write it before pipeline.start())\n", meta.c_str());
-        return false;
-    }
-    fclose(mf);
+    return env && *env ? env : "/dev/shm/ovd_";
+}
 
-    for (auto const &layer : inputLayers) {
+static bool load_snapshot(std::vector<NvDsInferLayerInfo> const &layers, unsigned maxBatchSize,
+                          unsigned fileRows, unsigned fileSlots, unsigned gen, bool verbose)
+{
+    std::string prefix = snapshot_prefix() + "g" + std::to_string(gen) + "_";
+    for (auto const &layer : layers) {
         size_t es = elemSize(layer.dataType);
         int slots = layer.inferDims.numDims > 0 ? layer.inferDims.d[0] : 0;
         if (slots <= 0) {
@@ -304,9 +335,60 @@ extern "C" bool NvDsInferInitializeInputLayers(
             printf("[ovd] WARNING: engine has %d class slots < snapshot K_MAX=%u, extra classes are dropped\n", slots, fileSlots);
         for (unsigned int r = 0; r < maxBatchSize && r < fileRows; ++r)
             memcpy(dst + r * rowBytes, src.data() + r * fileRowBytes, copySlots * slotBytes);
-        printf("[ovd] loaded %s: %u rows x %d slots x %zu bytes (file: %u slots)\n",
-               layer.layerName, maxBatchSize, slots, slotBytes, fileSlots);
+        if (verbose)
+            printf("[ovd] loaded %s: %u rows x %d slots x %zu bytes (file: %u slots, generation %u)\n",
+                   layer.layerName, maxBatchSize, slots, slotBytes, fileSlots, gen);
     }
     fflush(stdout);
     return true;
+}
+
+extern "C" bool NvDsInferInitializeInputLayers(
+    std::vector<NvDsInferLayerInfo> const &inputLayers,
+    NvDsInferNetworkInfo const &networkInfo,
+    unsigned int maxBatchSize)
+{
+    unsigned rows = 0, slots = 0, gen = 0;
+    if (!read_meta(snapshot_prefix(), rows, slots, gen)) {
+        printf("[ovd] MISSING/bad %smeta.txt (write it before pipeline.start())\n", snapshot_prefix().c_str());
+        return false;
+    }
+    if (!load_snapshot(inputLayers, maxBatchSize, rows, slots, gen, true)) return false;
+    std::lock_guard<std::mutex> lk(g_live.mu);
+    g_live.text = true;
+    g_live.applied = gen;
+    g_live.failed = ~0u;
+    g_live.queued = g_live.parsed = 0;
+    g_live.starts.assign(1, {0ULL, gen});
+    return true;
+}
+
+extern "C" bool NvDsInferUpdateInputLayers(
+    std::vector<NvDsInferLayerInfo> const &inputLayers,
+    NvDsInferNetworkInfo const &networkInfo,
+    unsigned int maxBatchSize,
+    unsigned int numFrames)
+{
+    unsigned rows = 0, slots = 0, gen = 0, applied = 0, failed = ~0u;
+    bool live;
+    {
+        std::lock_guard<std::mutex> lk(g_live.mu);
+        live = g_live.text;
+        applied = g_live.applied;
+        failed = g_live.failed;
+    }
+    bool changed = false, tried = false;
+    if (live && read_meta(snapshot_prefix(), rows, slots, gen) && gen != applied && gen != failed) {
+        tried = true;
+        changed = load_snapshot(inputLayers, maxBatchSize, rows, slots, gen, true);
+    }
+    std::lock_guard<std::mutex> lk(g_live.mu);
+    if (changed) {
+        g_live.applied = gen;
+        g_live.starts.push_back({g_live.queued, gen});
+    } else if (tried) {
+        g_live.failed = gen;
+    }
+    g_live.queued += numFrames;
+    return changed;
 }

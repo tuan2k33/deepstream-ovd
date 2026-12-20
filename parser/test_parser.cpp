@@ -50,13 +50,41 @@ int main()
     }
 
     setenv("OVD_SNAPSHOT_PREFIX", "output/test_snapshot_", 1);
-    FILE *f = fopen("output/test_snapshot_meta.txt", "w"); fputs("2 3\n", f); fclose(f);
-    uint8_t file[2][3][4]; for (int r = 0; r < 2; ++r) for (int k = 0; k < 3; ++k) for (int t = 0; t < 4; ++t) file[r][k][t] = 100 * r + 10 * k + t;
-    f = fopen("output/test_snapshot_text_mask.bin", "wb"); fwrite(file, 1, sizeof(file), f); fclose(f);
+    auto write_snapshot = [](unsigned gen, unsigned rows, unsigned slots, int base) {
+        uint8_t file[2][3][4];
+        for (unsigned r = 0; r < 2; ++r) for (unsigned k = 0; k < 3; ++k) for (unsigned t = 0; t < 4; ++t) file[r][k][t] = base + 100 * r + 10 * k + t;
+        std::string path = "output/test_snapshot_g" + std::to_string(gen) + "_text_mask.bin";
+        FILE *f = fopen(path.c_str(), "wb"); fwrite(file, 1, rows * slots * 4, f); fclose(f);
+        f = fopen("output/test_snapshot_meta.txt.tmp", "w"); fprintf(f, "%u %u %u\n", rows, slots, gen); fclose(f);
+        std::rename("output/test_snapshot_meta.txt.tmp", "output/test_snapshot_meta.txt");
+    };
+    write_snapshot(0, 2, 3, 0);
     uint8_t buf[2][2][4];
     std::vector<NvDsInferLayerInfo> in = {{UINT8, {2, {2, 4}, 8}, "text_mask", buf}};
     assert(NvDsInferInitializeInputLayers(in, net, 2));
     for (int r = 0; r < 2; ++r) for (int k = 0; k < 2; ++k) for (int t = 0; t < 4; ++t) assert(buf[r][k][t] == 100 * r + 10 * k + t);
-    std::remove("output/test_snapshot_meta.txt"); std::remove("output/test_snapshot_text_mask.bin");
-    std::puts("parser tests passed (float32 and float16, snapshot input layers)");
+
+    auto parse_gen = [&](int cls) {
+        float one[1][6] = {{10, 10, 50, 50, 0.9f, (float)cls}};
+        std::vector<NvDsInferLayerInfo> o = {layer("detections", FLOAT, one, 1, 6, 1)};
+        o[0].inferDims.numDims = 2;
+        std::vector<NvDsInferObjectDetectionInfo> objs;
+        assert(OvdParseBoxes(o, net, params, objs) && objs.size() == 1);
+        return objs[0].classId;
+    };
+    assert(!NvDsInferUpdateInputLayers(in, net, 2, 2));
+    assert(parse_gen(1) == 1 && parse_gen(1) == 1);
+    write_snapshot(2, 2, 3, 70);
+    std::remove("output/test_snapshot_g2_text_mask.bin");
+    assert(!NvDsInferUpdateInputLayers(in, net, 2, 1));
+    assert(!NvDsInferUpdateInputLayers(in, net, 2, 0));
+    write_snapshot(3, 2, 3, 70);
+    assert(NvDsInferUpdateInputLayers(in, net, 2, 3));
+    for (int r = 0; r < 2; ++r) for (int k = 0; k < 2; ++k) for (int t = 0; t < 4; ++t) assert(buf[r][k][t] == 70 + 100 * r + 10 * k + t);
+    assert(!NvDsInferUpdateInputLayers(in, net, 2, 2));
+    assert(parse_gen(1) == 1);
+    assert(parse_gen(1) == 3 * CLASS_STRIDE + 1 && parse_gen(1) == 3 * CLASS_STRIDE + 1 && parse_gen(0) == 3 * CLASS_STRIDE);
+    assert(parse_gen(2) == 3 * CLASS_STRIDE + 2);
+    for (const char *n : {"output/test_snapshot_meta.txt", "output/test_snapshot_g0_text_mask.bin", "output/test_snapshot_g2_text_mask.bin", "output/test_snapshot_g3_text_mask.bin"}) std::remove(n);
+    std::puts("parser tests passed (float32 and float16, snapshot input layers, live update with generation tags)");
 }
