@@ -69,6 +69,45 @@ An engine folder holds the TensorRT engine(s) and `manifest.json`:
 | `classes.text_encoder` | `text`: `engine` (relative to the folder), `tokenizer` (a Hugging Face tokenizer: repo id from the local cache or a local folder with `tokenizer.json`; padded and truncated to `max_len`), `inputs.ids`/`inputs.mask` int64 `[B,max_len]`, `outputs.features` fp16 `[B,max_len,dim]` / `outputs.mask` bool `[B,max_len]` |
 | `source` | how the engine was made; informational |
 
+## Engine contract `ovd/2` (DRAFT)
+
+Draft, not implemented by any pipeline yet. `ovd/1` stays as it is for single-engine folders; `ovd/2` splits one model into a **backbone** engine that runs once per image and a **head** engine that runs once per (image, class) pair. A model whose image features do not depend on the classes (late fusion) can use it: the cost is paid per class in use instead of per class slot, and a class change needs no input patching of the backbone engine.
+
+```json
+{
+  "contract": "ovd/2",
+  "model": "sam3",
+  "input": {"name": "pixel_values", "size": 420, "color": "RGB", "resize": "stretch", "mean": 127.5, "scale": 0.00784313725490196},
+  "backbone": {"engine": "vit.engine", "max_batch": 4, "outputs": ["fpn0", "fpn1", "fpn2"]},
+  "head": {
+    "engine": "head.engine",
+    "max_rows": 20,
+    "inputs": {"fpn0": "fpn0", "fpn1": "fpn1", "fpn2": "fpn2"},
+    "classes": {"features": "text_features", "mask": "text_mask"},
+    "outputs": {"detections": "detections", "masks": "masks"}
+  },
+  "classes": {"mode": "text", "max_len": 32, "dim": 256, "text_encoder": {"engine": "text_encoder.engine", "tokenizer": "facebook/sam3",
+              "inputs": {"ids": "input_ids", "mask": "attention_mask"}, "outputs": {"features": "text_features", "mask": "text_mask"}}},
+  "source": {"exporter": "SAM3-Edge export.py", "mode": "text", "checkpoint": "facebook/sam3", "fix": true, "prune": []}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `input` | as in `ovd/1`: the image input of the backbone engine |
+| `backbone.engine`, `max_batch` | the engine that takes `input` and runs once per image; its dynamic batch is 1..`max_batch` |
+| `backbone.outputs` | the backbone's output tensor names, in the order the head list them; the dtype and shape are those of the engine's bindings (fp16 `[B,C,H,W]` for SAM3) |
+| `head.inputs` | map head input tensor name -> backbone output name that feeds it. Every entry is fed with the backbone feature of the row's image |
+| `head.classes.features`, `mask` | `text`: head inputs that carry the row's class: `features` fp16 `[rows,max_len,dim]`, `mask` bool `[rows,max_len]` (an all-false mask marks an unused row: it scores 0). For `baked`: absent, the class is part of the head and the rows are images x `labels` in label order (open point: a `baked` head still needs a way to pick the label per row) |
+| `head.max_rows` | largest dynamic rows axis (axis 0 of every head input and output), a profile of 1..`max_rows` |
+| `head.outputs.detections` | `[rows,Q,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`; box and score as in `ovd/1` (pixels of the size x size input, clamped); Q is the engine's query count (axis 1) |
+| `head.outputs.masks` | optional `[rows,Q,h,w]`, as in `ovd/1`, row r and query q belong to detections `[r,q]` |
+| `classes` | as in `ovd/1` minus `k_max` and `inputs` (the number of classes is bounded by `head.max_rows` only): `text` has `max_len`, `dim`, `text_encoder`; `baked` has `labels` |
+
+**Rows.** A host builds a list of rows; row r is a pair (image b_r, class c_r), where b_r indexes the backbone batch of the current inference and c_r the class list (`labels`, or the encoded texts). For every head input the host puts the backbone output of image b_r at row r (the features are repeated or gathered per row; the head never sees a batch of images), and the class inputs of c_r at row r. Rows of one inference are independent: any subset and order of pairs is valid, up to `max_rows`, so each camera pays only for its own classes.
+
+**Class column.** The head cannot know the class list, so the `class` column of `detections` is not meaningful (engines write 0). The host sets it to c_r, the index of the row's class in the class list, after the head runs; a detection's image is b_r. The row number r is the only link between a detection and its (image, class) pair, so a host keeps its row list until the output is parsed. Everything else (score threshold, NMS within a row, mask resampling) works as in `ovd/1` with the class slot replaced by the row.
+
 ## How it works
 
 **baked.** The engine takes only an image and runs in `nvinfer` like any detector. Cameras with different classes share one engine: `run_baked.py` takes the union of every camera's classes and picks, under the `engines` folder, the engine whose manifest `labels` contain all of them (the one with the fewest labels; `size` and `model` narrow the choice). Each camera then keeps only its own classes. When the config changes, it picks again: the same engine updates only the per-camera filter; another one is swapped in through `nvinfer`'s `config-file-path` without a restart; if none has the classes, it logs an error and keeps the current engine and classes. It never builds an engine: export the class sets you need beforehand.
