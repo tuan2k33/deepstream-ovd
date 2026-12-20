@@ -1,8 +1,8 @@
 """Fake RTSP cameras from one H264 mp4, for the DeepStream pipelines: rtsp://127.0.0.1:8554/cam0 .. cam{N-1}. Uses the system's libgstrtspserver
 through ctypes (no dev package, no gir, no download needed). Each client gets the file from its start; make the file long enough:
 
-    ffmpeg -stream_loop 8 -i test/data/pedestrians.mp4 -c copy test/data/pedestrians_2min.mp4
-    python3 test/rtsp_serve.py test/data/pedestrians_2min.mp4 2
+    ffmpeg -stream_loop 8 -i output/video/street.mp4 -c copy output/video/street_long.mp4
+    /usr/bin/python3 test/rtsp_serve.py output/video/street_long.mp4 2
 """
 import ctypes, os, sys
 

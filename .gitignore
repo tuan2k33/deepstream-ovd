@@ -1,0 +1,11 @@
+.venv
+.env
+/data
+output/
+*.so
+test/test_parser
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+*.swp
