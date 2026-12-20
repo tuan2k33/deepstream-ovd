@@ -164,7 +164,7 @@ def build_pipeline(sources, width, height, infer_interval, infer_config, flt, ou
     p.add("nvvideoconvert", "conv1", {})
     p.link("tiler", "conv1")
 
-    p.add("nvdsosd", "osd", {"process-mode": 0, "display-text": True, "display-mask": True})
+    p.add("nvdsosd", "osd", {"process-mode": 1, "display-text": True, "display-mask": True})
     p.link("conv1", "osd")
 
     p.add("nvvideoconvert", "conv2", {})
