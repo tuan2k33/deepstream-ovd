@@ -10,7 +10,7 @@
 
 ## Next
 - Live `text` change over RTSP: `set()` returns in 0.02 s but `nvinfer` reloads the 968 MB engine 11-15 s later while the stream stalls, and until then the new labels sit on the old features (people labelled `cow`). Find out whether the reload can be made faster or hidden (swap the labels only after the reload).
-- A second exporter on the contract (YOLOE or Grounding DINO) to prove it is model-neutral.
+- A second exporter on the contract (Grounding DINO, its own `<Model>-Edge` repo) to prove it is model-neutral. YOLOE dropped (AGPL-3.0).
 - Real cameras; TensorRT 11.5 rebuild of `setup/trt11.sh` from scratch (the shared build was made against 11.4 headers and runs on 11.5).
 
 ## Stuck

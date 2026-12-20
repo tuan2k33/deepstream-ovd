@@ -1,6 +1,6 @@
 # deepstream-ovd
 
-Multi-camera DeepStream pipelines for open-vocabulary detection and segmentation models (SAM3, Grounding DINO, YOLOE, ...) exported to one engine contract.
+Multi-camera DeepStream pipelines for open-vocabulary detection and segmentation models (SAM3, Grounding DINO, ...) exported to one engine contract.
 
 An exporter (for SAM3: [SAM3-Edge](https://github.com/tuan2k33/SAM3-Edge)) writes TensorRT engines plus a `manifest.json` that follows the engine contract `ovd/1` below (this README is its canonical definition). The pipelines here read only that manifest: they do not know which model built the engine. They read RTSP or `file://` sources, run one shared `nvinfer` + NvSORT tracker, draw boxes and instance masks, and write an annotated H264 mp4 to `output/`. Both reload the classes while running when you edit their config file.
 
