@@ -1,58 +1,25 @@
 #!/usr/bin/env python3
-"""
-Production DeepStream 9 RTSP pipeline for the set-classes (baked-classes)
-mode of export.py -- multi-camera, each camera can have its own prompt, all
-sharing ONE engine baked with the union of every camera's classes
-(spec_cache.py), post-filtered per camera by cls_id (PerCameraFilter).
-
-Prompts are hot-reloadable: edit config.txt while the pipeline is running
-and it recomputes the union, builds a new engine if one doesn't exist yet
-(spec_cache.ensure_spec), and swaps nvinfer onto it live via
-config-file-path -- no GStreamer restart.
-
-Reads all settings from config.txt (or $DS_CONFIG override):
-  [sources]  urls           -- one RTSP url per line, in camera-index order
-  [model]    export         -- the export config (path relative to this file, e.g. ../configs/set_classes.txt):
-                               imgsz, fix, prune... of the shared engine; its classes are replaced by the union
-             classes, conf  -- fallback prompt/threshold for cameras with
-                                no own [camN] section
-  [camN]     classes         -- optional per-camera prompt override
-  [pipeline] width, height, infer_interval, run_seconds, output_file
-
-Usage:
-    CUDA_VISIBLE_DEVICES=1 python3 ds9_set_classes.py  # live cameras (config_set_classes.txt)
-
-To test against a video file instead of a live camera, restream it as fake
-RTSP yourself (e.g. via mediamtx + ffmpeg) and point a `urls` entry at that
-local stream.
-"""
-
 import configparser
 import math
 import os
-import re
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
 
-_HERE = Path(__file__).parent
-sys.path[:0] = [str(_HERE), str(_HERE.parent)]
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
 
 from pyservicemaker import Pipeline, BatchMetadataOperator, Probe
 
-import config
-import spec_cache
+import engines
 
 TRACKER_LIB = os.environ.get("DS_ROOT", "/opt/nvidia/deepstream/deepstream") + "/lib/libnvds_nvmultiobjecttracker.so"
-CONFIG_PATH = Path(os.environ.get("DS_CONFIG", str(_HERE / "config_set_classes.txt")))
+CONFIG_PATH = Path(os.environ.get("DS_CONFIG", str(_HERE / "configs" / "baked.txt")))
 
 
 def tracker_available():
-    """NvSORT needs libmosquitto.so.1 (from the libmosquitto1 package). If
-    it's missing, nvtracker fails at init and takes the whole pipeline down
-    with it -- check for it up front."""
     import ctypes
     if not os.path.exists(TRACKER_LIB):
         return False
@@ -63,12 +30,16 @@ def tracker_available():
         return False
 
 
+def resolve(path):
+    return path if os.path.isabs(path) else os.path.normpath(os.path.join(CONFIG_PATH.resolve().parent, path))
+
+
 def read_config():
-    cfg = configparser.ConfigParser()
+    cfg = configparser.ConfigParser(inline_comment_prefixes=("#",))
     cfg.read(CONFIG_PATH)
     sources = [s.strip() for s in cfg.get("sources", "urls").strip().splitlines() if s.strip()]
-    assert not cfg.has_option("model", "imgsz"), "[model] imgsz moved to the export config ([model] export = ../configs/set_classes.txt)"
-    ecfg = config.read(config.resolve(cfg.get("model", "export", fallback="../configs/set_classes.txt"), CONFIG_PATH))
+    model = dict(engines=resolve(cfg.get("model", "engines")), model=cfg.get("model", "model", fallback="").strip() or None,
+                 size=cfg.getint("model", "size", fallback=0) or None)
     conf = cfg.getfloat("model", "conf", fallback=0.4)
     default_classes = [c.strip() for c in cfg.get("model", "classes", fallback="object").split(",") if c.strip()]
 
@@ -87,33 +58,18 @@ def read_config():
         run_seconds=cfg.getint("pipeline", "run_seconds", fallback=0),
         output_file=cfg.get("pipeline", "output_file", fallback=""),
     )
-    return sources, ecfg, conf, camera_prompts, pcfg
+    return sources, model, conf, camera_prompts, pcfg
 
 
-def patch_infer_config(engine_dir, batch_size, conf, num_classes):
-    """Fix up batch-size to match the camera count + set a threshold for
-    EVERY class in the union. (export.py only emits [class-attrs-0];
-    missing entries fall back to threshVec[0] in the parser -- declare them
-    explicitly to be safe.)"""
-    path = os.path.join(engine_dir, "config_infer.txt")
-    text = Path(path).read_text()
-    text = re.sub(r"^batch-size=.*$", f"batch-size={batch_size}", text, flags=re.M)
-    text = re.sub(r"^num-detected-classes=.*$", f"num-detected-classes={num_classes}", text, flags=re.M)
-    text = re.sub(r"\n\[class-attrs-\d+\][^\[]*", "\n", text).rstrip() + "\n"
-    for c in range(num_classes):
-        text += f"\n[class-attrs-{c}]\npre-cluster-threshold={conf}\n"
-    Path(path).write_text(text)
-    return path
+def pick_engine(model, camera_prompts, size=None):
+    union = engines.camera_union(camera_prompts)
+    m = engines.pick_baked(model["engines"], union, size or model["size"], model["model"])
+    if m is None:
+        return None, None, union
+    return m, engines.class_ids(m["classes"]["labels"], camera_prompts), union
 
 
 class PerCameraFilter(BatchMetadataOperator):
-    """Filters detections by each camera's cls_id whitelist, and logs a
-    per-frame summary. union/allow can be updated LIVE by the watcher
-    thread when config.txt changes -- guarded by a Lock since
-    handle_metadata() runs on GStreamer's own thread, different from the
-    watcher's. A few "transitional" frames right at swap time are accepted
-    (the new union is already set but nvinfer is still on the old engine)."""
-
     def __init__(self, union_classes, cam_to_cls_ids):
         super().__init__()
         self.lock = threading.Lock()
@@ -157,7 +113,7 @@ class PerCameraFilter(BatchMetadataOperator):
 
 
 def build_pipeline(sources, width, height, infer_interval, infer_config, flt, output_file):
-    p = Pipeline("sam3fixed-ds")
+    p = Pipeline("ovd-set-classes")
     names = [f"cam{i}" for i in range(len(sources))]
 
     for uri, name in zip(sources, names):
@@ -185,7 +141,7 @@ def build_pipeline(sources, width, height, infer_interval, infer_config, flt, ou
     if tracker_available():
         p.add("nvtracker", "tracker", {
             "ll-lib-file":    TRACKER_LIB,
-            "ll-config-file": str(_HERE / "config_tracker_NvSORT_i5.yml"),
+            "ll-config-file": str(_HERE / "configs" / "tracker.yml"),
             "tracker-width":  640,
             "tracker-height": 384,
             "gpu-id":         0,
@@ -232,13 +188,7 @@ def build_pipeline(sources, width, height, infer_interval, infer_config, flt, ou
     return p
 
 
-def watcher_thread(ecfg, conf, n_cams, pipeline, flt, active_union_box, stop_event):
-    """Polls config.txt's mtime. On change: re-reads per-camera prompts,
-    recomputes the union; if it DIFFERS from the active union -> ensure_spec
-    (build if missing) -> patch config_infer.txt -> nvinfer.set({"config-
-    file-path": ...}) -> update the filter. If the union hasn't changed
-    (only per-camera whitelists moved), just update the filter, no engine
-    swap needed."""
+def watcher_thread(model, conf, n_cams, pipeline, flt, active, stop_event):
     last_mtime = CONFIG_PATH.stat().st_mtime
 
     while not stop_event.is_set():
@@ -258,59 +208,57 @@ def watcher_thread(ecfg, conf, n_cams, pipeline, flt, active_union_box, stop_eve
             print(f"[watcher] error reading config: {e}", flush=True)
             continue
 
-        union, cam_map = spec_cache.union_classes(camera_prompts)
-        print(f"\n[watcher] config.txt change -> prompts={camera_prompts}", flush=True)
-        print(f"[watcher] new union = {union}", flush=True)
-
-        if union == active_union_box[0]:
-            print("[watcher] union unchanged -> only updating the whitelist, NOT swapping the engine", flush=True)
-            flt.update(union, cam_map)
+        print(f"\n[watcher] config change -> prompts={camera_prompts}", flush=True)
+        m, cam_map, union = pick_engine(model, camera_prompts, active[0]["input"]["size"])
+        if m is None:
+            print(f"[watcher] ERROR: no engine under {model['engines']} has the classes {union} "
+                  f"(input size {active[0]['input']['size']}); keeping {active[0]['folder']} and the previous classes", flush=True)
             continue
-
-        t0 = time.time()
-        try:
-            engine_dir = spec_cache.ensure_spec(union, ecfg)
-        except Exception as e:
-            print(f"[watcher] engine build failed: {e}", flush=True)
+        labels = m["classes"]["labels"]
+        if m["folder"] == active[0]["folder"]:
+            print(f"[watcher] {m['folder']} still fits -> only updating the per-camera filter", flush=True)
+            flt.update(labels, cam_map)
             continue
-        infer_config = patch_infer_config(engine_dir, n_cams, conf, len(union))
-        print(f"[watcher] engine ready ({time.time()-t0:.1f}s) -> {engine_dir}", flush=True)
-
-        flt.update(union, cam_map)
+        if n_cams > m["max_batch"]:
+            print(f"[watcher] ERROR: {m['folder']} takes at most {m['max_batch']} cameras; keeping {active[0]['folder']}", flush=True)
+            continue
+        infer_config = engines.write_infer_config(m, n_cams, conf, len(labels))
+        flt.update(labels, cam_map)
         try:
             pipeline["infer"].set({"config-file-path": infer_config})
-            print(f"[watcher] triggered OTF swap -> {infer_config}", flush=True)
+            print(f"[watcher] swapped engine -> {m['folder']} ({infer_config})", flush=True)
         except Exception as e:
             print(f"[watcher] set() RAISED: {e!r}", flush=True)
-        active_union_box[0] = union
+        active[0] = m
 
 
 def main():
-    sources, ecfg, conf, camera_prompts, pcfg = read_config()
+    sources, model, conf, camera_prompts, pcfg = read_config()
     if not sources:
-        sys.exit("ERROR: config.txt [sources]/urls is empty")
+        sys.exit("ERROR: [sources] urls is empty")
 
-    union, cam_map = spec_cache.union_classes(camera_prompts)
+    m, cam_map, union = pick_engine(model, camera_prompts)
+    if m is None:
+        sys.exit(f"ERROR: no engine under {model['engines']} has the classes {union}: export one first")
+    if len(sources) > m["max_batch"]:
+        sys.exit(f"ERROR: {len(sources)} cameras > max_batch {m['max_batch']} of {m['folder']}")
+    labels = m["classes"]["labels"]
     print(f"[ds9] {len(sources)} cams  prompts={camera_prompts}")
-    print(f"[ds9] union (shared engine): {union}  cam->cls_id: {cam_map}")
+    print(f"[ds9] engine: {m['folder']}  labels={labels}  cam->cls_id: {cam_map}")
+    infer_config = engines.write_infer_config(m, len(sources), conf, len(labels))
 
-    engine_dir = spec_cache.ensure_spec(union, ecfg)
-    config.check_engine(os.path.join(engine_dir, "sam3.engine"), ecfg)
-    infer_config = patch_infer_config(engine_dir, len(sources), conf, len(union))
-    print(f"[ds9] engine: {engine_dir}")
-
-    default_out = f"output/vis_set-classes_{'_'.join(union)}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+    default_out = f"output/set-classes_{'_'.join(engines.norm(c).replace(' ', '-') for c in union)}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
     output_file = str(_HERE / (pcfg["output_file"] or default_out))
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-    flt = PerCameraFilter(union, cam_map)
+    flt = PerCameraFilter(labels, cam_map)
     pipeline = build_pipeline(sources, pcfg["width"], pcfg["height"], pcfg["infer_interval"],
                                infer_config, flt, output_file)
 
     pipeline_done = threading.Event()
     stop_called   = threading.Event()
     stop_watcher  = threading.Event()
-    active_union_box = [union]
+    active = [m]
 
     def _run():
         pipeline.start().wait()
@@ -334,7 +282,7 @@ def main():
 
     threading.Thread(target=_run, daemon=True).start()
     watcher = threading.Thread(target=watcher_thread, daemon=True, args=(
-        ecfg, conf, len(sources), pipeline, flt, active_union_box, stop_watcher))
+        model, conf, len(sources), pipeline, flt, active, stop_watcher))
     watcher.start()
 
     t0 = time.time()

@@ -1,80 +1,98 @@
-"""
-Union-prompt spec cache: multiple cameras can have different prompts/classes,
-but they all use ONE SHARED engine baked with the UNION of every class
-currently needed -- this fits how nvinfer batches multiple sources through
-one model. Post-processing (in ds9_set_classes.py) filters detections back down to
-the classes each individual camera actually wants, by cls_id.
-
-engine_dir for a given union gets a stable name (classes sorted + normalized)
-so the same set of classes always maps to the same folder, regardless of
-which camera declared them first.
-"""
+import json
 import os
-import subprocess
-import sys
+from pathlib import Path
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.dirname(_HERE)
-sys.path.insert(0, _ROOT)
-import config
-
-EXPORT = os.path.join(_ROOT, "export.py")
+CONTRACT = "ovd/1"
+ROOT = Path(__file__).resolve().parent
+PLUGIN = ROOT / "parser" / "libovd_parser.so"
+INFER_DIR = ROOT / "output" / "nvinfer"
 
 
-def union_classes(camera_prompts):
-    """camera_prompts: dict cam_id -> list[str] classes (can be empty -> ["object"]).
-    Returns (union_sorted, cam_to_cls_ids) -- the union, stably sorted, plus a
-    mapping of each camera to its list of cls_id (index into the union) it
-    needs to filter for."""
-    seen = set()
-    for classes in camera_prompts.values():
-        for c in (classes or ["object"]):
-            seen.add(c.strip())
-    union_sorted = sorted(seen)
-
-    cam_to_cls_ids = {}
-    for cam_id, classes in camera_prompts.items():
-        classes = classes or ["object"]
-        cam_to_cls_ids[cam_id] = [union_sorted.index(c.strip()) for c in classes]
-
-    return union_sorted, cam_to_cls_ids
+def norm(name):
+    return " ".join(name.lower().split())
 
 
-def engine_dir_for(union_classes_sorted, export_cfg):
-    return config.engine_dir(export_cfg, union_classes_sorted)
+def load(folder):
+    folder = os.path.abspath(folder)
+    path = os.path.join(folder, "manifest.json")
+    with open(path) as f:
+        m = json.load(f)
+    if m.get("contract") != CONTRACT:
+        raise ValueError(f"{path}: contract {m.get('contract')!r}, this pipeline reads {CONTRACT}")
+    if m["input"].get("resize", "stretch") != "stretch":
+        raise ValueError(f"{path}: resize {m['input']['resize']!r} is not supported, only stretch")
+    m["folder"] = folder
+    return m
 
 
-def is_spec_ready(engine_dir):
-    return os.path.exists(os.path.join(engine_dir, "sam3.engine"))
+def scan(root):
+    out = []
+    for d in sorted(os.listdir(root)):
+        folder = os.path.join(root, d)
+        if os.path.isfile(os.path.join(folder, "manifest.json")):
+            try:
+                out.append(load(folder))
+            except (ValueError, KeyError, json.JSONDecodeError) as e:
+                print(f"[engines] skipped {folder}: {e}", flush=True)
+    return out
 
 
-def ensure_spec(union_classes_sorted, export_cfg):
-    """Return engine_dir, building it via export.py with the export config (classes = the union) if not already present."""
-    engine_dir = engine_dir_for(union_classes_sorted, export_cfg)
-    if is_spec_ready(engine_dir):
-        print(f"[spec_cache] already available: {engine_dir}")
-        return engine_dir
-
-    print(f"[spec_cache] not yet specialized, building: classes={union_classes_sorted} "
-          f"from {export_cfg['path']} ...")
-    cmd = [sys.executable, EXPORT, export_cfg["path"], "--set", "classes=" + ",".join(union_classes_sorted)]
-    subprocess.run(cmd, check=True, cwd=_ROOT)
-
-    if not is_spec_ready(engine_dir):
-        raise RuntimeError(f"export.py finished but no engine found at {engine_dir}")
-    print(f"[spec_cache] build done: {engine_dir}")
-    return engine_dir
+def camera_union(camera_classes):
+    return list(dict.fromkeys(c for cam in sorted(camera_classes) for c in camera_classes[cam]))
 
 
-if __name__ == "__main__":
-    camera_prompts = {
-        0: ["truck"],
-        1: ["person"],
-        2: ["dog", "person"],
-        3: [],
-    }
-    union, cam_map = union_classes(camera_prompts)
-    print("union classes:", union)
-    print("cam -> cls_ids:", cam_map)
-    engine_dir = engine_dir_for(union, config.read(os.path.join(_ROOT, "configs", "set_classes.txt")))
-    print("engine_dir:", engine_dir)
+def pick_baked(root, classes, size=None, model=None):
+    want = {norm(c) for c in classes}
+    found = []
+    for m in scan(root):
+        c = m["classes"]
+        if c.get("mode") != "baked" or not os.path.exists(os.path.join(m["folder"], m["engine"])):
+            continue
+        if size is not None and m["input"]["size"] != size or model and m.get("model") != model:
+            continue
+        labels = {norm(l) for l in c["labels"]}
+        if want <= labels:
+            found.append((len(labels), m["folder"], m))
+    return min(found, key=lambda x: x[:2])[2] if found else None
+
+
+def class_ids(labels, camera_classes):
+    index = {norm(l): i for i, l in enumerate(labels)}
+    return {cam: [index[norm(c)] for c in classes] for cam, classes in camera_classes.items()}
+
+
+def write_infer_config(m, batch_size, conf, num_classes):
+    INFER_DIR.mkdir(parents=True, exist_ok=True)
+    path = INFER_DIR / (os.path.basename(m["folder"]) + ".txt")
+    inp, outs = m["input"], m["outputs"]
+    S = inp["size"]
+    masks = bool(outs.get("masks"))
+    blobs = ";".join([outs["detections"]] + ([outs["masks"]] if masks else []))
+    parser = "parse-bbox-instance-mask-func-name=OvdParseBoxesMasks\noutput-instance-mask=1" if masks else "parse-bbox-func-name=OvdParseBoxes"
+    color = {"RGB": 0, "BGR": 1}[inp.get("color", "RGB")]
+    mean = inp["mean"]
+    path.write_text(f"""\
+[property]
+gpu-id=0
+model-engine-file={os.path.join(m['folder'], m['engine'])}
+num-detected-classes={num_classes}
+batch-size={batch_size}
+net-scale-factor={inp['scale']}
+offsets={mean};{mean};{mean}
+model-color-format={color}
+infer-dims=3;{S};{S}
+maintain-aspect-ratio=0
+network-mode=2
+process-mode=1
+network-type={3 if masks else 0}
+segmentation-threshold=0.5
+cluster-mode=4
+gie-unique-id=1
+output-blob-names={blobs}
+{parser}
+custom-lib-path={PLUGIN}
+
+[class-attrs-all]
+pre-cluster-threshold={conf}
+""")
+    return str(path)

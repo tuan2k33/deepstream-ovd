@@ -4,7 +4,7 @@ urls =
     rtsp://cam1
 
 [model]
-export = ../configs/set_classes.txt
+engines = ../../SAM3-Edge/weight
 classes = truck, car
 conf = 0.4
 

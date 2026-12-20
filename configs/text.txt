@@ -10,8 +10,8 @@ prompt = bus, truck
 prompt = car, person
 
 [model]
+engine = ../../SAM3-Edge/weight/sam3_420_open-text
 conf = 0.3
-export = ../configs/open_text.txt
 
 [pipeline]
 width = 1280
