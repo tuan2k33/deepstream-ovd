@@ -2,7 +2,7 @@
 
 Multi-camera DeepStream pipelines for open-vocabulary detection and segmentation models (SAM3, Grounding DINO, YOLOE, ...) exported to one engine contract.
 
-An exporter (for SAM3: [SAM3-Edge](../SAM3-Edge)) writes TensorRT engines plus a `manifest.json` that follows the engine contract `ovd/1` below. The pipelines here read only that manifest: they do not know which model built the engine. They read RTSP or `file://` sources, run one shared `nvinfer` + NvSORT tracker, draw boxes and instance masks, and write an annotated H264 mp4 to `output/`. Both reload the classes while running when you edit their config file.
+An exporter (for SAM3: [SAM3-Edge](https://github.com/tuan2k33/SAM3-Edge)) writes TensorRT engines plus a `manifest.json` that follows the engine contract `ovd/1` below (this README is its canonical definition). The pipelines here read only that manifest: they do not know which model built the engine. They read RTSP or `file://` sources, run one shared `nvinfer` + NvSORT tracker, draw boxes and instance masks, and write an annotated H264 mp4 to `output/`. Both reload the classes while running when you edit their config file.
 
 **Tested on:** DeepStream 9.2 + pyservicemaker, TensorRT 11.5, Python 3.14, CUDA 13, one environment (RTX 3050 Ti 4 GB, WSL2), with SAM3 engines from SAM3-Edge, on file sources. DeepStream 9.2 is released for TensorRT 10.16 + Python 3.12: `setup/trt11.sh` rebuilds the parts that depend on those versions (no sudo).
 
@@ -23,7 +23,7 @@ source setup/env.sh          # in every shell that runs a pipeline
 
 Python needs `tensorrt`, `numpy`, `cuda-python` and `tokenizers` + `huggingface_hub` (for `run_text.py`); `pyservicemaker` comes from DeepStream (`setup/env.sh` puts the build of `setup/trt11.sh` on `PYTHONPATH`). Also needed: `ffmpeg`.
 
-`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parser. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. Why each step is needed: SAM3-Edge `research/NOTES.md`, section 3.
+`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parser. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. Why each step is needed: SAM3-Edge [`research/NOTES.md`](https://github.com/tuan2k33/SAM3-Edge/blob/main/research/NOTES.md), section 3.
 
 **A stock DeepStream install** (`/opt/nvidia/deepstream/deepstream`, its own TensorRT 10 and Python 3.12) also works: build the engines on that machine (an engine only loads in the TensorRT version that built it) and build the parser yourself:
 
@@ -47,7 +47,7 @@ An engine folder holds the TensorRT engine(s) and `manifest.json`:
   "outputs": {"detections": "detections", "masks": "masks"},
   "max_batch": 16,
   "classes": {"mode": "baked", "labels": ["car", "truck"]},
-  "source": {"exporter": "SAM3-Edge export.py", "mode": "set-classes", "checkpoint": "facebook/sam3", "fix": true, "prune": []}
+  "source": {"exporter": "SAM3-Edge export.py", "mode": "baked", "checkpoint": "facebook/sam3", "fix": true, "prune": []}
 }
 ```
 
@@ -60,12 +60,11 @@ An engine folder holds the TensorRT engine(s) and `manifest.json`:
 | `outputs.detections` | `[B,N,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`, in pixels of the size x size input, clamped to it; `class` is the class slot (index into `labels`, or the text slot) |
 | `outputs.masks` | optional, `[B,N,h,w]` fp16 or fp32 probabilities in [0,1]; row i belongs to detection row i and covers the whole input image (not the box) |
 | `max_batch` | largest batch of the engine's profile (cameras per `nvinfer`) |
-| `classes.mode` | `baked`, `text` or `none` |
+| `classes.mode` | `baked` or `text` |
 | `classes.labels` | `baked`: the class names, in slot order |
 | `classes.k_max`, `max_len`, `dim` | `text`: class slots per image, tokens per class, feature size |
 | `classes.inputs` | `text`: the engine's extra inputs `features` fp16 `[B,k_max,max_len,dim]` and `mask` bool `[B,k_max,max_len]` (a slot with an all-false mask is unused and scores 0) |
 | `classes.text_encoder` | `text`: `engine` (relative to the folder), `tokenizer` (a Hugging Face tokenizer: repo id from the local cache or a local folder with `tokenizer.json`; padded and truncated to `max_len`), `inputs.ids`/`inputs.mask` int64 `[B,max_len]`, `outputs.features` fp16 `[B,max_len,dim]` / `outputs.mask` bool `[B,max_len]` |
-| `postprocess` | `host`: the raw output needs a host post-process; no pipeline here runs it (class mode `none`) |
 | `source` | how the engine was made; informational |
 
 ## How it works
@@ -133,7 +132,7 @@ prompt = forklift, person
 prompt = spilled liquid on the floor
 
 [model]
-engine = ../../SAM3-Edge/weight/sam3_420_open-text
+engine = ../../SAM3-Edge/weight/sam3_420_text
 conf = 0.3
 
 [pipeline]
@@ -182,7 +181,7 @@ deepstream-ovd/
 
 ## History
 
-Split from [SAM3-Edge](../SAM3-Edge) on 2026-12-20 (its `deepstream/` folder, with history). Since then: engines are found through `manifest.json` (contract `ovd/1`) instead of SAM3-Edge's export configs; the parser and the text encoder are model-neutral; `run_baked.py` uses only engines that already exist; instance masks are drawn (`output-instance-mask=1`, masks at least 2 x 2).
+Split from [SAM3-Edge](https://github.com/tuan2k33/SAM3-Edge) on 2026-12-20 (its `deepstream/` folder, with history). Since then: engines are found through `manifest.json` (contract `ovd/1`) instead of SAM3-Edge's export configs; the parser and the text encoder are model-neutral; `run_baked.py` uses only engines that already exist; instance masks are drawn (`output-instance-mask=1`, masks at least 2 x 2), and objects a camera did not ask for draw no mask either. SAM3-Edge's modes are now named after the class modes (`baked`, `text`; engine folders `sam3_{imgsz}_baked_{classes}`, `sam3_{imgsz}_text`).
 
 ## AI Disclosure
 
