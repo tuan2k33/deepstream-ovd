@@ -15,6 +15,7 @@ from pyservicemaker import Pipeline, BatchMetadataOperator, Probe
 
 import engines
 
+HIDDEN_MASK_THRESHOLD = 2.0
 TRACKER_LIB = os.environ.get("DS_ROOT", "/opt/nvidia/deepstream/deepstream") + "/lib/libnvds_nvmultiobjecttracker.so"
 CONFIG_PATH = Path(os.environ.get("DS_CONFIG", str(_HERE / "configs" / "baked.txt")))
 
@@ -105,6 +106,7 @@ class PerCameraFilter(BatchMetadataOperator):
                     obj.rect_params.has_bg_color = 0
                     obj.text_params.display_text = ""
                     obj.text_params.set_bg_clr = 0
+                    obj.mask_params.threshold = HIDDEN_MASK_THRESHOLD
             self.last_conf[cam] = cur
             if cls_conf:
                 parts = [f"{n}×{len(cs)} avg={sum(cs)/len(cs):.2f} max={max(cs):.2f}"

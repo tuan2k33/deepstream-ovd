@@ -16,6 +16,7 @@ from pyservicemaker import Pipeline, BatchMetadataOperator, Probe
 import engines
 from text_encoder import TextEncoder
 
+HIDDEN_MASK_THRESHOLD = 2.0
 TRACKER_LIB = os.environ.get("DS_ROOT", "/opt/nvidia/deepstream/deepstream") + "/lib/libnvds_nvmultiobjecttracker.so"
 CONFIG_PATH = Path(os.environ.get("DS_CONFIG", str(_HERE / "configs" / "text.txt")))
 SNAPSHOT = f"/dev/shm/ovd_{os.getpid()}_"
@@ -114,6 +115,7 @@ class PromptLabeler(BatchMetadataOperator):
                     obj.rect_params.has_bg_color = 0
                     obj.text_params.display_text = ""
                     obj.text_params.set_bg_clr = 0
+                    obj.mask_params.threshold = HIDDEN_MASK_THRESHOLD
                     continue
                 shown = conf if conf > 0.05 else prev.get(obj.object_id)
                 cur[obj.object_id] = shown
