@@ -2,9 +2,10 @@ import json
 import os
 from pathlib import Path
 
-CONTRACT = "ovd/1"
+CONTRACTS = {"baked": "ovd/1", "text": "ovd/2"}
 ROOT = Path(__file__).resolve().parent
 PLUGIN = ROOT / "parser" / "libovd_parser.so"
+NONE_PLUGIN = ROOT / "parser" / "libovd_none.so"
 INFER_DIR = ROOT / "output" / "nvinfer"
 
 
@@ -17,8 +18,10 @@ def load(folder):
     path = os.path.join(folder, "manifest.json")
     with open(path) as f:
         m = json.load(f)
-    if m.get("contract") != CONTRACT:
-        raise ValueError(f"{path}: contract {m.get('contract')!r}, this pipeline reads {CONTRACT}")
+    if m.get("contract") not in CONTRACTS.values():
+        raise ValueError(f"{path}: contract {m.get('contract')!r}, this pipeline reads {', '.join(CONTRACTS.values())}")
+    if CONTRACTS.get(m["classes"].get("mode")) != m["contract"]:
+        raise ValueError(f"{path}: class mode {m['classes'].get('mode')!r} does not belong to contract {m['contract']}")
     if m["input"].get("resize", "stretch") != "stretch":
         raise ValueError(f"{path}: resize {m['input']['resize']!r} is not supported, only stretch")
     m["folder"] = folder
@@ -94,5 +97,35 @@ custom-lib-path={PLUGIN}
 
 [class-attrs-all]
 pre-cluster-threshold={conf}
+""")
+    return str(path)
+
+
+def write_backbone_config(m, batch_size):
+    INFER_DIR.mkdir(parents=True, exist_ok=True)
+    path = INFER_DIR / (os.path.basename(m["folder"]) + "_backbone.txt")
+    inp = m["input"]
+    S = inp["size"]
+    mean = inp["mean"]
+    color = {"RGB": 0, "BGR": 1}[inp.get("color", "RGB")]
+    path.write_text(f"""\
+[property]
+gpu-id=0
+model-engine-file={os.path.join(m['folder'], m['backbone']['engine'])}
+batch-size={batch_size}
+net-scale-factor={inp['scale']}
+offsets={mean};{mean};{mean}
+model-color-format={color}
+infer-dims=3;{S};{S}
+maintain-aspect-ratio=0
+network-mode=2
+process-mode=1
+network-type=0
+parse-bbox-func-name=OvdParseNone
+custom-lib-path={NONE_PLUGIN}
+num-detected-classes=1
+output-tensor-meta=1
+disable-output-host-copy=1
+gie-unique-id=1
 """)
     return str(path)

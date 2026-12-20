@@ -12,6 +12,9 @@ prompt = car, person
 [model]
 engine = ../../SAM3-Edge/weight/sam3_420_text
 conf = 0.3
+masks = true
+cuda_graph = true
+keep_text_encoder = false
 
 [pipeline]
 width = 1280
