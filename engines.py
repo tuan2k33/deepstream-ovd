@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parent
 PLUGIN = ROOT / "parser" / "libovd_parser.so"
 NONE_PLUGIN = ROOT / "parser" / "libovd_none.so"
 INFER_DIR = ROOT / "output" / "nvinfer"
+SCALING_FILTER = 1
 
 
 def norm(name):
@@ -85,6 +86,7 @@ offsets={mean};{mean};{mean}
 model-color-format={color}
 infer-dims=3;{S};{S}
 maintain-aspect-ratio=0
+scaling-filter={SCALING_FILTER}
 network-mode=2
 process-mode=1
 network-type={3 if masks else 0}
@@ -118,6 +120,7 @@ offsets={mean};{mean};{mean}
 model-color-format={color}
 infer-dims=3;{S};{S}
 maintain-aspect-ratio=0
+scaling-filter={SCALING_FILTER}
 network-mode=2
 process-mode=1
 network-type=0
