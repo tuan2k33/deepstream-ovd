@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
@@ -7,6 +8,9 @@ import torch
 from tokenizers import Tokenizer
 
 from head import Trt
+
+PROMPT_FREE = "object"
+PROMPT_FREE_FILE = Path(__file__).resolve().parent / "prompts" / "object.pt"
 
 
 def _tokenizer_file(name, filename):
@@ -48,6 +52,8 @@ class TextEncoder:
         self.path = os.path.join(m["folder"], te["engine"])
         self.trt = None
         self.cache = {}
+        d = torch.load(PROMPT_FREE_FILE, map_location="cuda")
+        self.cache[PROMPT_FREE] = (d["text_features"][0].half(), d["text_mask"][0].bool())
         self.stream = torch.cuda.Stream()
 
     def encode(self, names):

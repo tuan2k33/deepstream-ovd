@@ -18,7 +18,7 @@ from pyservicemaker import Pipeline, BatchMetadataOperator, Probe, osd
 
 import engines
 import head as headmod
-from text_encoder import TextEncoder
+from text_encoder import PROMPT_FREE, TextEncoder
 from colors import object_color
 
 CLASS_STRIDE = 16
@@ -53,7 +53,7 @@ def read_config():
     for i in range(len(sources)):
         prompts[i] = split_classes(cfg.get(f"cam{i}", "prompt", fallback=""))
         if not prompts[i]:
-            sys.exit(f"ERROR: the config is missing [cam{i}]/prompt")
+            prompts[i] = [PROMPT_FREE]
     mcfg = dict(
         folder=folder,
         conf=cfg.getfloat("model", "conf", fallback=0.3),
