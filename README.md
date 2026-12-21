@@ -12,7 +12,7 @@ Exporters: SAM3-Edge (https://github.com/tuan2k33/SAM3-Edge).
 |---|---|---|
 | Engine | class mode `baked` (`ovd/1`): classes fixed in the engine, one engine per class set | class mode `text` (`ovd/2`): classes are runtime inputs; a backbone, a head and a text encoder engine for any classes |
 | Config | `configs/baked.txt` | `configs/text.txt` |
-| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder encodes the new classes and the next batch uses them: classes seen before apply in about 0.2 s, new ones in a few seconds (the encoder engine is loaded for that and freed), no stall and no wrong labels |
+| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder encodes the new classes and the next batch uses them: classes seen before show in about 0.5 s (encode 0.01 s, the rest is the config poll and the pipeline), new ones in about 6.5 s (the encoder engine is loaded for that and freed), no stall and no wrong labels |
 | Limits | cost grows with the number of classes in the engine | up to `head.max_rows` classes summed over the cameras, up to `backbone.max_batch` cameras; cost grows with the classes in use |
 
 ## Quick start
