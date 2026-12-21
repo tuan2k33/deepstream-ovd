@@ -127,6 +127,8 @@ run_text.py
     -> nvtracker -> PromptLabeler (keeps and labels each camera's own classes) -> tiler -> nvdsosd -> nvv4l2h264enc -> mp4
 ```
 
+**External text** (prototype, `run_external.py`, `configs/external.txt`: `engine`, `text`, `plugin`, `classes`). A `baked` engine whose K class slots are filled at runtime by the exporter's TensorRT plugin (manifest `classes.external`, labels `slot0..`): the app loads the plugin `.so` before `nvinfer` reads the engine, encodes the classes with the `text` engine folder's text encoder and calls the plugin's `ovd_set_text` on every config change. Stock `nvinfer`, baked speed (2 cameras, interval 0: 13.6 vs 13.8 fps), classes seen before switch in about 0.5 s, new ones in about 8 s, no stall; unlike `run_text.py` there is no generation tag, so 1-2 in-flight frames per camera can carry the new labels on the old features.
+
 Both write their `nvinfer` config to `output/nvinfer/` from the manifest. For `baked` the parser (`OvdParseBoxesMasks`, or `OvdParseBoxes` for an engine without masks) keeps detections over the score threshold, runs NMS within each class, and resamples each mask bilinearly over its box; `run_text.py` does the same in `head.py`.
 
 ## Configs
@@ -217,6 +219,7 @@ Do not commit a config that holds camera credentials.
 deepstream-ovd/
 ├── run_baked.py      # pipeline for class mode baked
 ├── run_text.py       # pipeline for class mode text
+├── run_external.py   # prototype: baked engine with external text (plugin), live classes in stock nvinfer
 ├── engines.py        # reads manifest.json (ovd/1, ovd/2), picks baked engines, writes the nvinfer configs
 ├── head.py           # text: TensorRT wrapper, the head engine with CUDA graphs, NMS, mask resampling
 ├── text_encoder.py   # text: Hugging Face tokenizer + text-encoder engine, loaded on demand
