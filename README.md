@@ -233,7 +233,7 @@ deepstream-ovd/
 
 ## History
 
-Split from SAM3-Edge on 2026-12-20. 2026-12-21: `text` became the split `ovd/2` (backbone in `nvinfer`, head in a Python probe); the earlier single-engine `ovd/1` text with live input patching of `nvinfer` was never built and is gone (commit `8216725`).
+Split from SAM3-Edge on 2026-12-20.
 
 ## AI Disclosure
 
