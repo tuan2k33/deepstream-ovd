@@ -59,12 +59,13 @@ An engine folder holds the TensorRT engine(s) and `manifest.json`:
 | `contract` | `ovd/1` |
 | `model` | free name of the model family (`sam3`, ...) |
 | `engine` | the engine that runs on images, relative to the folder |
-| `input` | the image input: tensor `name`, fp32 `[B,3,size,size]` (square), `color` `RGB` (or `BGR`), `resize` `stretch` (plain resize to size x size, no letterbox), value fed = `(pixel - mean) * scale` on 0-255 pixels |
-| `outputs.detections` | `[B,N,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`, in pixels of the size x size input, clamped to it; `class` is the class index (into `labels`) |
+| `input` | the image input: tensor `name`, fp32 `[B,3,height,width]`, `width` and `height` in pixels (a square input also has `size` = both; older manifests have only `size`), `color` `RGB` (or `BGR`), `resize` `stretch` (plain resize to width x height, no letterbox), value fed = `(pixel - mean) * scale` on 0-255 pixels |
+| `outputs.detections` | `[B,N,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`, in pixels of the width x height input, clamped to it; `class` is the class index (into `labels`) |
 | `outputs.masks` | optional, `[B,N,h,w]` fp16 or fp32 probabilities in [0,1]; row i belongs to detection row i and covers the whole input image (not the box) |
 | `max_batch` | largest batch of the engine's profile (cameras per `nvinfer`) |
 | `classes.mode` | `baked` |
 | `classes.labels` | the class names, in slot order |
+| `classes.external` | optional, external text (prototype): `plugin` (the TensorRT plugin library, relative to the folder; load it with `RTLD_GLOBAL` before the engine), `set` (its C function `int set(const void* features, const void* mask, int k)`: fp16 `[k,max_len,dim]` and bool `[k,max_len]`, host or device pointers), `version` (`unsigned long long version()`, +1 per `set`), `slots` (K), `max_len`, `dim`, `generation` `{mod, stride}`: `class` = `version() % mod * stride + slot`, the version of the features that run read |
 | `source` | how the engine was made; informational |
 
 ## Engine contract `ovd/2` (class mode `text`)
@@ -92,13 +93,13 @@ An engine folder holds the TensorRT engine(s) and `manifest.json`:
 
 | Field | Meaning |
 |---|---|
-| `input` | the image input of the backbone engine: tensor `name`, fp32 `[B,3,size,size]` (square), `color` `RGB` (or `BGR`), `resize` `stretch` (plain resize to size x size, no letterbox), value fed = `(pixel - mean) * scale` on 0-255 pixels |
+| `input` | the image input of the backbone engine, as in `ovd/1`: `[B,3,height,width]`, `width`, `height` (and `size` when square), `color`, `resize`, `mean`, `scale` |
 | `backbone.engine`, `max_batch` | the engine that takes `input` and runs once per image; its dynamic batch is 1..`max_batch` (cameras per `nvinfer`) |
 | `backbone.outputs` | the backbone's output tensor names; dtype and shape are those of the engine's bindings (fp16 `[B,C,H,W]` for SAM3) |
 | `head.inputs` | map head input tensor name -> backbone output name that feeds it; every entry is fed with the backbone feature of the row's image |
 | `head.classes.features`, `mask` | head inputs that carry the row's class: `features` fp16 `[rows,max_len,dim]`, `mask` bool `[rows,max_len]` |
 | `head.max_rows` | largest dynamic rows axis (axis 0 of every head input and output), a profile of 1..`max_rows`; it bounds the classes summed over the cameras of one batch and sets the head's memory |
-| `head.outputs.detections` | `[rows,Q,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`: pixels of the size x size input, clamped to it; Q is the engine's query count (axis 1); the engine writes 0 in `class` (the host sets it) |
+| `head.outputs.detections` | `[rows,Q,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`: pixels of the width x height input, clamped to it; Q is the engine's query count (axis 1); the engine writes 0 in `class` (the host sets it) |
 | `head.outputs.masks` | optional `[rows,Q,h,w]` fp16 or fp32 probabilities in [0,1] over the whole input image; row r and query q belong to detections `[r,q]` |
 | `classes.mode` | `text` |
 | `classes.max_len`, `dim` | tokens per class, feature size |
@@ -127,7 +128,7 @@ run_text.py
     -> nvtracker -> PromptLabeler (keeps and labels each camera's own classes) -> tiler -> nvdsosd -> nvv4l2h264enc -> mp4
 ```
 
-**External text** (prototype, `run_external.py`, `configs/external.txt`: `engine`, `text`, `plugin`, `classes`). A `baked` engine whose K class slots are filled at runtime by the exporter's TensorRT plugin (manifest `classes.external`, labels `slot0..`): the app loads the plugin `.so` before `nvinfer` reads the engine, encodes the classes with the `text` engine folder's text encoder and calls the plugin's `ovd_set_text` on every config change. Stock `nvinfer`, baked speed (2 cameras, interval 0: 13.6 vs 13.8 fps), classes seen before switch in about 0.5 s, new ones in about 8 s, no stall; unlike `run_text.py` there is no generation tag, so 1-2 in-flight frames per camera can carry the new labels on the old features.
+**External text** (prototype, `run_external.py`, `configs/external.txt`: `engine`, `text`, `classes`, optional `plugin` to override the one in the engine folder). A `baked` engine whose K class slots are filled at runtime by the exporter's TensorRT plugin (manifest `classes.external`, labels `slot0..`): the app loads the plugin `.so` from the engine folder before `nvinfer` reads the engine, encodes the classes with the `text` engine folder's text encoder and calls the plugin's `set` on every config change. The engine writes the generation of the features it read into `class` (`generation`), and the app keeps the labels and camera filter of each generation, so a detection is named from the classes it was computed with, as in `run_text.py`. Stock `nvinfer`, baked speed (2 cameras, interval 0: 13.6 vs 13.8 fps), classes seen before switch in about 0.5 s, new ones in about 8 s, no stall.
 
 Both write their `nvinfer` config to `output/nvinfer/` from the manifest. For `baked` the parser (`OvdParseBoxesMasks`, or `OvdParseBoxes` for an engine without masks) keeps detections over the score threshold, runs NMS within each class, and resamples each mask bilinearly over its box; `run_text.py` does the same in `head.py`.
 
@@ -192,10 +193,10 @@ run_seconds = 60
 |---|---|
 | `urls` | one source per line: `rtsp://`, `rtspt://` (RTSP over TCP, use it if the picture breaks up) or `file:///abs/path.mp4` |
 | `engines` | baked: the folder holding engine folders (each with `manifest.json`), relative to the config file |
-| `model`, `size` | baked, optional: only engines with this manifest `model` / input size |
+| `model`, `size` | baked, optional: only engines with this manifest `model` / input size (`S` or `WxH`) |
 | `engine` | text: the engine folder, relative to the config file |
 | `conf` | score threshold |
-| `masks` | text, default `true`: draw instance masks (`false` is faster) |
+| `masks` | default `true`: draw instance masks (`false` is faster; baked: the parser skips them) |
 | `cuda_graph` | text, default `true`: one CUDA graph per row count for the head |
 | `keep_text_encoder` | text, default `false`: keep the text encoder engine (711 MB) loaded; `false` loads it only when a new class appears |
 | `classes` / `prompt` | comma-separated class names; under `[model]` the fallback (baked), under `[camN]` that camera's; text: an empty prompt is prompt-free, one learned `object` slot (`prompts/object.pt`) that finds objects of any class |
