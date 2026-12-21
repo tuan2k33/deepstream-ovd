@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import colorsys
 import configparser
 import math
 import os
@@ -11,13 +12,21 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
-from pyservicemaker import Pipeline, BatchMetadataOperator, Probe
+from pyservicemaker import Pipeline, BatchMetadataOperator, Probe, osd
 
 import engines
 
 HIDDEN_MASK_THRESHOLD = 2.0
+UNTRACKED = 0xFFFFFFFFFFFFFFFF
+
 TRACKER_LIB = os.environ.get("DS_ROOT", "/opt/nvidia/deepstream/deepstream") + "/lib/libnvds_nvmultiobjecttracker.so"
 CONFIG_PATH = Path(os.environ.get("DS_CONFIG", str(_HERE / "configs" / "baked.txt")))
+
+
+def track_color(object_id, cls):
+    key = cls if object_id == UNTRACKED else object_id
+    r, g, b = colorsys.hsv_to_rgb((key * 0.618033988749895) % 1.0, 0.75, 1.0)
+    return osd.Color(r, g, b, 1.0)
 
 
 def tracker_available():
@@ -99,6 +108,7 @@ class PerCameraFilter(BatchMetadataOperator):
                     conf = float(obj.confidence)
                     shown = conf if conf > 0.05 else prev.get(obj.object_id)
                     cur[obj.object_id] = shown
+                    obj.rect_params.border_color = track_color(int(obj.object_id), cls)
                     obj.text_params.display_text = f"{name} {shown:.2f}" if shown else name
                     cls_conf.setdefault(name, []).append(conf)
                 else:
