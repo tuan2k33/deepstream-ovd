@@ -18,7 +18,7 @@ from pyservicemaker import Pipeline, BatchMetadataOperator, Probe, osd
 
 import engines
 import head as headmod
-from text_encoder import PROMPT_FREE, TextEncoder
+from text_encoder import PROMPT_FREE, PROMPT_FREE_LABEL, TextEncoder
 from colors import object_color
 
 CLASS_STRIDE = 16
@@ -304,9 +304,10 @@ class PromptLabeler(BatchMetadataOperator):
                 conf = float(obj.confidence)
                 shown = conf if conf > 0.05 else prev.get(obj.object_id)
                 cur[obj.object_id] = shown
-                obj.rect_params.border_color = object_color(name, int(obj.object_id))
-                obj.text_params.display_text = f"{name} {shown:.2f}" if shown else name
-                shown_names.add(name)
+                label = name or PROMPT_FREE_LABEL
+                obj.rect_params.border_color = object_color(label, int(obj.object_id))
+                obj.text_params.display_text = f"{label} {shown:.2f}" if shown else label
+                shown_names.add(label)
                 tags.add(g)
                 nframe += 1
             self.last_conf[cam] = cur

@@ -9,7 +9,8 @@ from tokenizers import Tokenizer
 
 from head import Trt
 
-PROMPT_FREE = "object"
+PROMPT_FREE = ""
+PROMPT_FREE_LABEL = "object"
 PROMPT_FREE_FILE = Path(__file__).resolve().parent / "prompts" / "object.pt"
 
 
