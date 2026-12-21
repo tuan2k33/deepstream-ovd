@@ -13,6 +13,7 @@
 - Keep the head's rows bounded: 4 cameras x 2 classes at `max_rows` 8; more needs a head built with a larger `max_rows` (about 48 MiB VRAM per row).
 - A second exporter on the contract (Grounding DINO, its own `<Model>-Edge` repo) to prove it is model-neutral. YOLOE dropped (AGPL-3.0).
 - Real cameras; TensorRT 11.5 rebuild of `setup/trt11.sh` from scratch (the shared build was made against 11.4 headers and runs on 11.5).
-- `run_external.py`: generation tag for in-flight frames, sync only the encoder stream (the 0.3 s switch is a device-wide sync); run `run_text.py` once with an empty prompt.
+- External text to production (plan in SAM3-Edge `SPRINT.md`): the generation tag goes into the contract (README first), `run_external.py` syncs only the encoder stream (the 0.3 s switch is a device-wide sync), loads the plugin `.so` named in the manifest instead of `plugin` in the config, and is tested with a class change every frame on 2 cameras.
+- Run `run_text.py` once with an empty prompt (prompt-free path, untested).
 
 ## Stuck
