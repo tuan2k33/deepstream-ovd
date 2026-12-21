@@ -152,10 +152,11 @@ class Stats:
 
 
 class HeadProbe(BatchMetadataOperator):
-    def __init__(self, head, state, conf, masks, width, height, size, stats):
+    def __init__(self, head, state, conf, masks, width, height, net_wh, stats):
         super().__init__()
         self.head, self.state, self.conf, self.masks = head, state, conf, masks
-        self.sx, self.sy, self.size = width / size, height / size, size
+        self.nw, self.nh = net_wh
+        self.sx, self.sy = width / self.nw, height / self.nh
         self.stats = stats
         self.fpn_names = list(head.names[0].keys())
         self.cls_names = head.names[1]
@@ -256,8 +257,8 @@ class HeadProbe(BatchMetadataOperator):
             tp.set_bg_clr = 1
             tp.text_bg_clr = osd.Color(0.0, 0.0, 0.0, 1.0)
             if mm is not None:
-                g = self.size
-                cm = headmod.box_mask(mm, x1 * mm.shape[1] / g, y1 * mm.shape[0] / g, (x2 - x1) * mm.shape[1] / g, (y2 - y1) * mm.shape[0] / g)
+                gx, gy = mm.shape[1] / self.nw, mm.shape[0] / self.nh
+                cm = headmod.box_mask(mm, x1 * gx, y1 * gy, (x2 - x1) * gx, (y2 - y1) * gy)
                 n = cm.size
                 ptr = libc.malloc(n * 4)
                 buf = np.ctypeslib.as_array((ctypes.c_float * n).from_address(ptr)).reshape(cm.shape)
@@ -397,7 +398,7 @@ def main():
     bad = check_prompts(m, prompts)
     if bad:
         sys.exit(f"ERROR: {bad}")
-    S = m["input"]["size"]
+    S = engines.input_wh(m["input"])
     print(f"[text] {len(sources)} cams prompts={prompts} masks={mcfg['masks']} cuda_graph={mcfg['cuda_graph']} keep_text_encoder={mcfg['keep_text_encoder']}", flush=True)
 
     encoder = TextEncoder(m, keep=mcfg["keep_text_encoder"])

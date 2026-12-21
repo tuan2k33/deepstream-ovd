@@ -45,6 +45,20 @@ def camera_union(camera_classes):
     return list(dict.fromkeys(c for cam in sorted(camera_classes) for c in camera_classes[cam]))
 
 
+def input_wh(inp):
+    """(width, height) of a manifest input: width and height, or the older square size."""
+    return (inp["width"], inp["height"]) if "width" in inp else (inp["size"], inp["size"])
+
+
+def parse_size(v):
+    """A config size, S or WxH, as (width, height); None when empty."""
+    v = (v or "").strip().lower()
+    if not v or v == "0":
+        return None
+    w, _, h = v.partition("x")
+    return (int(w), int(h or w))
+
+
 def pick_baked(root, classes, size=None, model=None):
     want = {norm(c) for c in classes}
     found = []
@@ -52,7 +66,7 @@ def pick_baked(root, classes, size=None, model=None):
         c = m["classes"]
         if c.get("mode") != "baked" or not os.path.exists(os.path.join(m["folder"], m["engine"])):
             continue
-        if size is not None and m["input"]["size"] != size or model and m.get("model") != model:
+        if size is not None and input_wh(m["input"]) != tuple(size) or model and m.get("model") != model:
             continue
         labels = {norm(l) for l in c["labels"]}
         if want <= labels:
@@ -65,12 +79,12 @@ def class_ids(labels, camera_classes):
     return {cam: [index[norm(c)] for c in classes] for cam, classes in camera_classes.items()}
 
 
-def write_infer_config(m, batch_size, conf, num_classes):
+def write_infer_config(m, batch_size, conf, num_classes, masks=True):
     INFER_DIR.mkdir(parents=True, exist_ok=True)
     path = INFER_DIR / (os.path.basename(m["folder"]) + ".txt")
     inp, outs = m["input"], m["outputs"]
-    S = inp["size"]
-    masks = bool(outs.get("masks"))
+    W, H = input_wh(inp)
+    masks = masks and bool(outs.get("masks"))
     blobs = ";".join([outs["detections"]] + ([outs["masks"]] if masks else []))
     parser = "parse-bbox-instance-mask-func-name=OvdParseBoxesMasks\noutput-instance-mask=1" if masks else "parse-bbox-func-name=OvdParseBoxes"
     color = {"RGB": 0, "BGR": 1}[inp.get("color", "RGB")]
@@ -84,7 +98,7 @@ batch-size={batch_size}
 net-scale-factor={inp['scale']}
 offsets={mean};{mean};{mean}
 model-color-format={color}
-infer-dims=3;{S};{S}
+infer-dims=3;{H};{W}
 maintain-aspect-ratio=0
 scaling-filter={SCALING_FILTER}
 network-mode=2
@@ -107,7 +121,7 @@ def write_backbone_config(m, batch_size):
     INFER_DIR.mkdir(parents=True, exist_ok=True)
     path = INFER_DIR / (os.path.basename(m["folder"]) + "_backbone.txt")
     inp = m["input"]
-    S = inp["size"]
+    W, H = input_wh(inp)
     mean = inp["mean"]
     color = {"RGB": 0, "BGR": 1}[inp.get("color", "RGB")]
     path.write_text(f"""\
@@ -118,7 +132,7 @@ batch-size={batch_size}
 net-scale-factor={inp['scale']}
 offsets={mean};{mean};{mean}
 model-color-format={color}
-infer-dims=3;{S};{S}
+infer-dims=3;{H};{W}
 maintain-aspect-ratio=0
 scaling-filter={SCALING_FILTER}
 network-mode=2
