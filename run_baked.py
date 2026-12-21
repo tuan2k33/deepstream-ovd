@@ -42,7 +42,7 @@ def read_config():
     cfg.read(CONFIG_PATH)
     sources = [s.strip() for s in cfg.get("sources", "urls").strip().splitlines() if s.strip()]
     model = dict(engines=resolve(cfg.get("model", "engines")), model=cfg.get("model", "model", fallback="").strip() or None,
-                 size=cfg.getint("model", "size", fallback=0) or None)
+                 size=engines.parse_size(cfg.get("model", "size", fallback="")), masks=cfg.getboolean("model", "masks", fallback=True))
     conf = cfg.getfloat("model", "conf", fallback=0.4)
     default_classes = [c.strip() for c in cfg.get("model", "classes", fallback="object").split(",") if c.strip()]
 
@@ -85,19 +85,20 @@ class PerCameraFilter(BatchMetadataOperator):
             self.union = union_classes
             self.allow = cam_to_cls_ids
 
+    def resolve(self, cam, cls, union, allow):
+        return (union[cls] if cls < len(union) else str(cls)), cls in allow.get(cam, ())
+
     def handle_metadata(self, batch_meta):
         with self.lock:
             union, allow = self.union, self.allow
         for frame_meta in batch_meta.frame_items:
             cam = frame_meta.pad_index
-            allowed = set(allow.get(cam, []))
             cls_conf = {}
             prev = self.last_conf.get(cam, {})
             cur = {}
             for obj in frame_meta.object_items:
-                cls = int(obj.class_id)
-                name = union[cls] if cls < len(union) else str(cls)
-                if cls in allowed:
+                name, shown_cls = self.resolve(cam, int(obj.class_id), union, allow)
+                if shown_cls:
                     conf = float(obj.confidence)
                     shown = conf if conf > 0.05 else prev.get(obj.object_id)
                     cur[obj.object_id] = shown
@@ -214,10 +215,10 @@ def watcher_thread(model, conf, n_cams, pipeline, flt, active, stop_event):
             continue
 
         print(f"\n[watcher] config change -> prompts={camera_prompts}", flush=True)
-        m, cam_map, union = pick_engine(model, camera_prompts, active[0]["input"]["size"])
+        m, cam_map, union = pick_engine(model, camera_prompts, engines.input_wh(active[0]["input"]))
         if m is None:
             print(f"[watcher] ERROR: no engine under {model['engines']} has the classes {union} "
-                  f"(input size {active[0]['input']['size']}); keeping {active[0]['folder']} and the previous classes", flush=True)
+                  f"(input size {'x'.join(map(str, engines.input_wh(active[0]['input'])))}); keeping {active[0]['folder']} and the previous classes", flush=True)
             continue
         labels = m["classes"]["labels"]
         if m["folder"] == active[0]["folder"]:
@@ -227,7 +228,7 @@ def watcher_thread(model, conf, n_cams, pipeline, flt, active, stop_event):
         if n_cams > m["max_batch"]:
             print(f"[watcher] ERROR: {m['folder']} takes at most {m['max_batch']} cameras; keeping {active[0]['folder']}", flush=True)
             continue
-        infer_config = engines.write_infer_config(m, n_cams, conf, len(labels))
+        infer_config = engines.write_infer_config(m, n_cams, conf, len(labels), model["masks"])
         flt.update(labels, cam_map)
         try:
             pipeline["infer"].set({"config-file-path": infer_config})
@@ -250,7 +251,7 @@ def main():
     labels = m["classes"]["labels"]
     print(f"[ds9] {len(sources)} cams  prompts={camera_prompts}")
     print(f"[ds9] engine: {m['folder']}  labels={labels}  cam->cls_id: {cam_map}")
-    infer_config = engines.write_infer_config(m, len(sources), conf, len(labels))
+    infer_config = engines.write_infer_config(m, len(sources), conf, len(labels), model["masks"])
 
     default_out = f"output/baked_{'_'.join(engines.norm(c).replace(' ', '-') for c in union)}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
     output_file = str(_HERE / (pcfg["output_file"] or default_out))

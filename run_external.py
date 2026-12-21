@@ -29,7 +29,8 @@ def read_config():
     cfg = configparser.ConfigParser(inline_comment_prefixes=("#",))
     cfg.read(CONFIG_PATH)
     sources = [s.strip() for s in cfg.get("sources", "urls").strip().splitlines() if s.strip()]
-    model = dict(engine=resolve(cfg.get("model", "engine")), text=resolve(cfg.get("model", "text")), plugin=resolve(cfg.get("model", "plugin")),
+    plugin = cfg.get("model", "plugin", fallback="").strip()
+    model = dict(engine=resolve(cfg.get("model", "engine")), text=resolve(cfg.get("model", "text")), plugin=resolve(plugin) if plugin else None,
                  conf=cfg.getfloat("model", "conf", fallback=0.4))
     default = [c.strip() for c in cfg.get("model", "classes", fallback="object").split(",") if c.strip()]
     prompts = {}
@@ -43,8 +44,8 @@ def read_config():
 
 
 class Classes:
-    def __init__(self, lib, encoder, slots):
-        self.lib, self.encoder, self.slots = lib, encoder, slots
+    def __init__(self, lib, encoder, slots, mod):
+        self.lib, self.encoder, self.slots, self.mod = lib, encoder, slots, mod
 
     def apply(self, prompts):
         union = engines.camera_union(prompts)
@@ -54,20 +55,36 @@ class Classes:
         feat, mask = self.encoder.encode(union)
         t1 = time.perf_counter()
         feat, mask = feat.contiguous(), mask.contiguous()
-        torch.cuda.synchronize()
+        torch.cuda.current_stream().synchronize()
         rc = self.lib.ovd_set_text(feat.data_ptr(), mask.data_ptr(), len(union))
         t2 = time.perf_counter()
         if rc != 0:
             raise RuntimeError(f"ovd_set_text returned {rc}")
+        gen = self.lib.ovd_text_version() % self.mod
         labels = union + [f"slot{i}" for i in range(len(union), self.slots)]
-        print(f"[external] classes {union}: encode {1e3 * (t1 - t0):.1f} ms, ovd_set_text {1e3 * (t2 - t1):.2f} ms", flush=True)
-        return labels, engines.class_ids(labels, prompts)
+        print(f"[external] classes {union} (generation {gen}): encode {1e3 * (t1 - t0):.1f} ms, ovd_set_text {1e3 * (t2 - t1):.2f} ms", flush=True)
+        return gen, labels, engines.class_ids(labels, prompts)
 
 
 class FrameLog(run_baked.PerCameraFilter):
-    def __init__(self, labels, cam_map):
-        super().__init__(labels, cam_map)
+    """class_id = gen * stride + slot (manifest classes.external.generation): each generation keeps the labels and camera filter it was set with, so a
+    detection is named from the classes its features came from. stride 0: a plain baked engine, class_id = slot."""
+
+    def __init__(self, labels, cam_map, stride=0, gen=0):
+        super().__init__({gen: labels}, {gen: cam_map})
+        self.stride = stride
         self.times = []
+
+    def set_generation(self, gen, labels, cam_map):
+        with self.lock:
+            self.union = {**self.union, gen: labels}
+            self.allow = {**self.allow, gen: cam_map}
+
+    def resolve(self, cam, cls, union, allow):
+        gen, slot = divmod(cls, self.stride) if self.stride else (0, cls)
+        if gen not in union:
+            return str(cls), False
+        return super().resolve(cam, slot, union[gen], allow[gen])
 
     def handle_metadata(self, batch_meta):
         now = time.time()
@@ -91,11 +108,11 @@ def watcher(classes, flt, stop):
         t0 = time.time()
         try:
             _, _, prompts, _ = read_config()
-            labels, cam_map = classes.apply(prompts)
+            gen, labels, cam_map = classes.apply(prompts)
         except Exception as e:
             print(f"[watcher] ERROR {e!r}; keeping the previous classes", flush=True)
             continue
-        flt.update(labels, cam_map)
+        flt.set_generation(gen, labels, cam_map)
         print(f"[watcher] t={t0:.3f} config change applied in {1e3 * (time.time() - t0):.1f} ms -> {prompts}", flush=True)
 
 
@@ -104,18 +121,24 @@ def main():
     m = engines.load(model["engine"])
     ext = m["classes"].get("external")
     if ext:
-        lib = ctypes.CDLL(model["plugin"], mode=ctypes.RTLD_GLOBAL)
+        gen_spec = ext.get("generation")
+        if not gen_spec:
+            sys.exit(f"ERROR: {m['folder']} has no classes.external.generation (an engine from before the generation tag): re-export it")
+        plugin = model["plugin"] or os.path.join(m["folder"], ext["plugin"])
+        lib = ctypes.CDLL(plugin, mode=ctypes.RTLD_GLOBAL)
         lib.ovd_set_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        lib.ovd_text_version.restype = ctypes.c_ulonglong
         encoder = TextEncoder(engines.load(model["text"]), keep=False)
-        classes = Classes(lib, encoder, ext["slots"])
-        labels, cam_map = classes.apply(prompts)
+        classes = Classes(lib, encoder, ext["slots"], gen_spec["mod"])
+        gen, labels, cam_map = classes.apply(prompts)
+        flt, num_classes = FrameLog(labels, cam_map, gen_spec["stride"], gen), gen_spec["mod"] * gen_spec["stride"]
     else:
         classes, labels = None, m["classes"]["labels"]
         cam_map = engines.class_ids(labels, prompts)
-    infer_config = engines.write_infer_config(m, len(sources), model["conf"], len(labels))
+        flt, num_classes = FrameLog(labels, cam_map), len(labels)
+    infer_config = engines.write_infer_config(m, len(sources), model["conf"], num_classes)
     output_file = str(_HERE / (pcfg["output_file"] or f"output/external_{time.strftime('%Y%m%d_%H%M%S')}.mp4"))
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
-    flt = FrameLog(labels, cam_map)
     pipeline = run_baked.build_pipeline(sources, pcfg["width"], pcfg["height"], pcfg["infer_interval"], infer_config, flt, output_file)
     done, stop = threading.Event(), threading.Event()
 
