@@ -196,7 +196,7 @@ run_seconds = 60
 | `masks` | text, default `true`: draw instance masks (`false` is faster) |
 | `cuda_graph` | text, default `true`: one CUDA graph per row count for the head |
 | `keep_text_encoder` | text, default `false`: keep the text encoder engine (711 MB) loaded; `false` loads it only when a new class appears |
-| `classes` / `prompt` | comma-separated class names; under `[model]` the fallback (baked), under `[camN]` that camera's |
+| `classes` / `prompt` | comma-separated class names; under `[model]` the fallback (baked), under `[camN]` that camera's; text: an empty prompt (or the single class `object`) is prompt-free, one learned `object` slot (`prompts/object.pt`) that finds objects of any class |
 | `width` / `height` | pipeline resolution, every source is scaled to it |
 | `infer_interval` | infer every N+1 frames, the tracker fills the rest (masks are drawn on inferred frames only) |
 | `run_seconds` | stop after N seconds; 0 = until Ctrl+C |
