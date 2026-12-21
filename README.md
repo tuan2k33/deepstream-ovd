@@ -220,6 +220,7 @@ deepstream-ovd/
 ├── engines.py        # reads manifest.json (ovd/1, ovd/2), picks baked engines, writes the nvinfer configs
 ├── head.py           # text: TensorRT wrapper, the head engine with CUDA graphs, NMS, mask resampling
 ├── text_encoder.py   # text: Hugging Face tokenizer + text-encoder engine, loaded on demand
+├── colors.py         # box and mask colour per object: hue from the class, shade from the track
 ├── configs/          # baked.txt, text.txt, tracker.yml (NvSORT)
 ├── parser/           # ovd_parser.cpp (baked parser), ovd_none.cpp (text: stub parser), test_parser.cpp, stub/ (header stand-in for the test)
 ├── setup/            # trt11.sh (DeepStream 9.2 for TensorRT 11 + Python 3.14), env.sh, the patch scripts
