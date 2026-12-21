@@ -4,8 +4,8 @@ urls =
     rtsp://cam1
 
 [model]
-engine = ../../SAM3-Edge/weight/sam3_420_baked_external4
-text = ../../SAM3-Edge/weight/sam3_420_text
+engine = ../../SAM3-Edge/weight/sam3_672_baked_external4
+text = ../../SAM3-Edge/weight/sam3_672_text
 plugin = ../../SAM3-Edge/output/plugin_build/libovd_text.so
 classes = person, car
 conf = 0.4

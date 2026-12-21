@@ -10,7 +10,7 @@ prompt = bus, truck
 prompt = car, person
 
 [model]
-engine = ../../SAM3-Edge/weight/sam3_420_text
+engine = ../../SAM3-Edge/weight/sam3_672_text
 conf = 0.3
 masks = true
 cuda_graph = true

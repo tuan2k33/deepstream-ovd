@@ -175,7 +175,7 @@ prompt = forklift, person
 prompt = spilled liquid on the floor
 
 [model]
-engine = /path/to/engines/sam3_420_text
+engine = /path/to/engines/sam3_672_text
 conf = 0.3
 masks = true
 cuda_graph = true
