@@ -13,7 +13,7 @@ Exporters: SAM3-Edge (https://github.com/tuan2k33/SAM3-Edge).
 | Engine | class mode `baked` (`ovd/1`): classes fixed in the engine, one engine per class set | class mode `text` (`ovd/2`): K class slots filled at runtime through the exporter's TensorRT plugin, any classes |
 | Config | `configs/baked.txt` | `configs/text.txt` |
 | Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the shared text encoder encodes the new classes and the plugin takes them for the next batch: classes seen before show in about 0.5 s, new ones in about 8 s (the encoder engine is loaded for that and freed), no stall, no reload and no wrong labels |
-| Limits | cost grows with the number of classes in the engine | up to K classes (the union over the cameras); every inference runs all K slots, so pick the smallest K that holds your classes |
+| Limits | cost grows with the number of classes in the engine | up to K classes (the union over the cameras); what an unused slot costs is up to the engine (SAM3-Edge engines run only 1, 2, 4, ... or K slots, the smallest that holds your classes) |
 
 ## Quick start
 
