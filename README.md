@@ -10,10 +10,10 @@ Exporters: SAM3-Edge (https://github.com/tuan2k33/SAM3-Edge).
 
 | | `run_baked.py` | `run_text.py` |
 |---|---|---|
-| Engine | class mode `baked` (`ovd/1`): classes fixed in the engine, one engine per class set | class mode `text` (`ovd/2`): classes are runtime inputs; a backbone, a head and a text encoder engine for any classes |
+| Engine | class mode `baked` (`ovd/1`): classes fixed in the engine, one engine per class set | class mode `text` (`ovd/2`): K class slots filled at runtime through the exporter's TensorRT plugin, any classes |
 | Config | `configs/baked.txt` | `configs/text.txt` |
-| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the text encoder encodes the new classes and the next batch uses them: classes seen before show in about 0.5 s (encode 0.01 s, the rest is the config poll and the pipeline), new ones in about 6.5 s (the encoder engine is loaded for that and freed), no stall and no wrong labels |
-| Limits | cost grows with the number of classes in the engine | up to `head.max_rows` classes summed over the cameras, up to `backbone.max_batch` cameras; cost grows with the classes in use |
+| Changing the classes | moves to another engine that already exists under `engines`, or only updates the per-camera filter if the current engine has them; never builds one | the shared text encoder encodes the new classes and the plugin takes them for the next batch: classes seen before show in about 0.5 s, new ones in about 8 s (the encoder engine is loaded for that and freed), no stall, no reload and no wrong labels |
+| Limits | cost grows with the number of classes in the engine | up to K classes (the union over the cameras); every inference runs all K slots, so pick the smallest K that holds your classes |
 
 ## Quick start
 
@@ -25,14 +25,13 @@ source setup/env.sh          # in every shell that runs a pipeline
 
 Python needs `tensorrt`, `numpy`, `pyyaml`, `torch` and `tokenizers` + `huggingface_hub` (for `run_text.py`); `pyservicemaker` comes from DeepStream (`setup/env.sh` puts the build of `setup/trt11.sh` on `PYTHONPATH`). Also needed: `ffmpeg`.
 
-`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parsers (`parser/libovd_parser.so` for `baked`, `parser/libovd_none.so` for `text`). `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. In short: `nvinfer` and its logger are recompiled against TensorRT 11 (the build-an-engine code TensorRT 11 removed is skipped), the closed tracker is pointed at TensorRT 11 with a symlink, NVIDIA's `libnvv4l2.so` stands in for the system `libv4l2` without root, and the `pyservicemaker` binding is patched for pybind11 on Python 3.14.
+`setup/trt11.sh` rebuilds DeepStream's `nvinfer` libraries and `pyservicemaker` only if they are not built yet (`OVD_REBUILD=1` forces it); it always rebuilds the parser `parser/libovd_parser.so`. `OVD_DS_HOME` moves the DeepStream folder from `~/.dev/deepstream`. In short: `nvinfer` and its logger are recompiled against TensorRT 11 (the build-an-engine code TensorRT 11 removed is skipped), the closed tracker is pointed at TensorRT 11 with a symlink, NVIDIA's `libnvv4l2.so` stands in for the system `libv4l2` without root, and the `pyservicemaker` binding is patched for pybind11 on Python 3.14.
 
 **A stock DeepStream install** (`/opt/nvidia/deepstream/deepstream`, its own TensorRT 10 and Python 3.12) also works: build the engines on that machine (an engine only loads in the TensorRT version that built it) and build the parser yourself:
 
 ```bash
 g++ -shared -fPIC -O2 -std=c++17 -o parser/libovd_parser.so parser/ovd_parser.cpp \
     -I/opt/nvidia/deepstream/deepstream/includes -I/usr/local/cuda/include
-g++ -shared -fPIC -O2 -std=c++17 -o parser/libovd_none.so parser/ovd_none.cpp -I/opt/nvidia/deepstream/deepstream/includes
 ```
 
 All `gpu-id` properties stay `0`; pick the GPU with `CUDA_VISIBLE_DEVICES=N`. On WSL2 set `DS_NVBUF_MEMTYPE=1` (`setup/env.sh` does). `DS_CONFIG` overrides the config file.
@@ -65,50 +64,42 @@ An engine folder holds the TensorRT engine(s) and `manifest.json`:
 | `max_batch` | largest batch of the engine's profile (cameras per `nvinfer`) |
 | `classes.mode` | `baked` |
 | `classes.labels` | the class names, in slot order |
-| `classes.external` | optional, external text (prototype): `plugin` (the TensorRT plugin library, relative to the folder; load it with `RTLD_GLOBAL` before the engine), `set` (its C function `int set(const void* features, const void* mask, int k)`: fp16 `[k,max_len,dim]` and bool `[k,max_len]`, host or device pointers), `version` (`unsigned long long version()`, +1 per `set`), `slots` (K), `max_len`, `dim`, `generation` `{mod, stride}`: `class` = `version() % mod * stride + slot`, the version of the features that run read |
 | `source` | how the engine was made; informational |
 
 ## Engine contract `ovd/2` (class mode `text`)
 
-`ovd/2` splits one model into a **backbone** engine that runs once per image, a **head** engine that runs once per (image, class) pair, and a **text encoder** engine that runs when the classes change. A model whose image features do not depend on the classes (late fusion, like SAM3) can use it: the cost is paid per class in use instead of per class slot, and a class change needs no engine reload.
+An `ovd/2` engine is an `ovd/1` engine whose K class slots are not constants: a TensorRT plugin that ships in the engine folder holds their text features, and the app fills it at runtime. The engine runs in stock `nvinfer` at baked speed, and a class change needs no rebuild and no reload. The text encoder that turns class names into features is a separate engine, shared by every `ovd/2` engine of the same model.
 
 ```json
 {
   "contract": "ovd/2",
   "model": "sam3",
-  "input": {"name": "pixel_values", "size": 420, "color": "RGB", "resize": "stretch", "mean": 127.5, "scale": 0.00784313725490196},
-  "backbone": {"engine": "vit.engine", "max_batch": 4, "outputs": ["fpn0", "fpn1", "fpn2"]},
-  "head": {
-    "engine": "head.engine",
-    "max_rows": 8,
-    "inputs": {"fpn0": "fpn0", "fpn1": "fpn1", "fpn2": "fpn2"},
-    "classes": {"features": "text_features", "mask": "text_mask"},
-    "outputs": {"detections": "detections", "masks": "masks"}
+  "engine": "sam3.engine",
+  "input": {"name": "pixel_values", "size": 672, "width": 672, "height": 672, "color": "RGB", "resize": "stretch", "mean": 127.5, "scale": 0.00784313725490196},
+  "outputs": {"detections": "detections", "masks": "masks"},
+  "max_batch": 4,
+  "classes": {
+    "mode": "text", "slots": 4, "max_len": 32, "dim": 256,
+    "plugin": "libovd_text.so", "set": "ovd_set_text", "version": "ovd_text_version",
+    "generation": {"mod": 8, "stride": 4},
+    "text_encoder": {"engine": "../sam3_text_encoder/text_encoder.engine", "tokenizer": "facebook/sam3",
+                     "inputs": {"ids": "input_ids", "mask": "attention_mask"}, "outputs": {"features": "text_features", "mask": "text_mask"}}
   },
-  "classes": {"mode": "text", "max_len": 32, "dim": 256, "text_encoder": {"engine": "text_encoder.engine", "tokenizer": "facebook/sam3",
-              "inputs": {"ids": "input_ids", "mask": "attention_mask"}, "outputs": {"features": "text_features", "mask": "text_mask"}}},
   "source": {"exporter": "SAM3-Edge export.py", "mode": "text", "checkpoint": "facebook/sam3", "fix": true, "prune": []}
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `input` | the image input of the backbone engine, as in `ovd/1`: `[B,3,height,width]`, `width`, `height` (and `size` when square), `color`, `resize`, `mean`, `scale` |
-| `backbone.engine`, `max_batch` | the engine that takes `input` and runs once per image; its dynamic batch is 1..`max_batch` (cameras per `nvinfer`) |
-| `backbone.outputs` | the backbone's output tensor names; dtype and shape are those of the engine's bindings (fp16 `[B,C,H,W]` for SAM3) |
-| `head.inputs` | map head input tensor name -> backbone output name that feeds it; every entry is fed with the backbone feature of the row's image |
-| `head.classes.features`, `mask` | head inputs that carry the row's class: `features` fp16 `[rows,max_len,dim]`, `mask` bool `[rows,max_len]` |
-| `head.max_rows` | largest dynamic rows axis (axis 0 of every head input and output), a profile of 1..`max_rows`; it bounds the classes summed over the cameras of one batch and sets the head's memory |
-| `head.outputs.detections` | `[rows,Q,6]` fp16 or fp32 = `x1 y1 x2 y2 score class`: pixels of the width x height input, clamped to it; Q is the engine's query count (axis 1); the engine writes 0 in `class` (the host sets it) |
-| `head.outputs.masks` | optional `[rows,Q,h,w]` fp16 or fp32 probabilities in [0,1] over the whole input image; row r and query q belong to detections `[r,q]` |
+| `contract`, `model`, `engine`, `input`, `outputs`, `max_batch`, `source` | as in `ovd/1`; N = `slots` x Q detection rows |
 | `classes.mode` | `text` |
+| `classes.slots` | K, the number of class slots; slot k fills detection rows k x Q .. (k+1) x Q - 1 |
 | `classes.max_len`, `dim` | tokens per class, feature size |
-| `classes.text_encoder` | `engine` (relative to the folder; dynamic batch of at least `backbone.max_batch`), `tokenizer` (a Hugging Face tokenizer: repo id from the local cache or a local folder with `tokenizer.json`; padded and truncated to `max_len`), `inputs.ids`/`inputs.mask` int64 `[B,max_len]`, `outputs.features` fp16 `[B,max_len,dim]` / `outputs.mask` bool `[B,max_len]` |
-| `source` | how the engine was made; informational |
-
-**Rows.** The host builds a list of rows for each inference; row r is a pair (image b_r, class c_r), where b_r indexes the backbone batch and c_r the class list. For every head input it puts the backbone output of image b_r at row r (repeated per row; the head never sees a batch of images) and the encoded class c_r in the class inputs. Rows are independent: any subset and order of pairs is valid, up to `max_rows`, so each camera pays only for its own classes. A row whose `mask` is all false scores 0.
-
-**Class column.** The head cannot know the class list, so the host sets the `class` column to c_r after the head runs; the row number is the only link between a detection and its (image, class) pair, so the host keeps its row list until the output is parsed. Score threshold, NMS (within a row) and mask resampling work as in `ovd/1` with the class replaced by the row.
+| `classes.plugin` | the TensorRT plugin library, relative to the folder; load it with `RTLD_GLOBAL` before the engine is deserialized |
+| `classes.set` | its C function `int set(const void* features, const void* mask, int k)`: fp16 `[k,max_len,dim]` and bool `[k,max_len]`, host or device pointers, k <= K; slots k..K-1 score 0; returns 0 on success |
+| `classes.version` | `unsigned long long version()`: +1 per `set` |
+| `classes.generation` | `{mod, stride}`: the `class` column is `version() % mod * stride + slot`, with the version of the features that inference read, so the app names a detection from the classes it was computed with |
+| `classes.text_encoder` | `engine` (relative to the folder; may sit in a shared folder), `tokenizer` (a Hugging Face tokenizer: repo id from the local cache or a local folder with `tokenizer.json`; padded and truncated to `max_len`), `inputs.ids`/`inputs.mask` int64 `[B,max_len]`, `outputs.features` fp16 `[B,max_len,dim]` / `outputs.mask` bool `[B,max_len]` |
 
 ## How it works
 
@@ -120,17 +111,15 @@ run_baked.py
     -> PerCameraFilter (each camera's own classes) -> tiler -> nvdsosd -> nvv4l2h264enc -> mp4
 ```
 
-**text.** The classes are runtime inputs and the model runs as three engines. `nvinfer` runs the backbone (`vit.engine`, image to feature maps) for the whole batch, with `disable-output-host-copy` and a stub parser (`parser/ovd_none.cpp`, no objects: `nvinfer` only marks a frame as inferred, which `nvtracker` needs, for detector-type networks). A probe on `nvinfer`'s output reads the feature maps as GPU tensors from the tensor meta (`frame_meta.tensor_items`, `torch.from_dlpack`), copies each frame's features once per class of that camera into the head's row buffer (device to device), and runs the head engine (`head.py`) on all rows of the batch, with one CUDA graph per row count. It keeps the detections above the score threshold, runs NMS per row and attaches object and mask meta (`class_id` = generation tag + the class's position in its camera's list). Only the classes in use cost anything, and each camera has its own. A class change in the config: `text_encoder.py` encodes the classes it has not seen (it loads the 711 MB text encoder engine for that and frees it again unless `keep_text_encoder = true`), the new features are swapped in between two batches, and the labels switch with the detections that come from them: the generation number rides in `class_id`, so a detection is always named from the classes it was computed with. No `nvinfer` reload, no stall. `nvtracker` and the per-camera labeller follow, as in `baked`.
+**text.** The engine runs in `nvinfer` like a baked one. `run_text.py` loads the plugin from the engine folder before `nvinfer` reads the engine, takes the union of every camera's classes, encodes the ones it has not seen with the shared text encoder (it loads the 711 MB encoder engine for that and frees it again unless `keep_text_encoder = true`) and calls the plugin's `set`. On a config change it does the same: the next inference uses the new features, and the generation in the `class` column tells the per-camera filter which labels and camera filter belong to each detection, so no label is wrong during the switch. An empty class list is prompt-free: one learned `object` slot (`prompts/object.pt`) that finds objects of any class.
 
 ```
 run_text.py
-  N x nvurisrcbin -> nvstreammux -> nvinfer (backbone, stub parser) -> head probe (head.engine on rows, detections + masks)
-    -> nvtracker -> PromptLabeler (keeps and labels each camera's own classes) -> tiler -> nvdsosd -> nvv4l2h264enc -> mp4
+  N x nvurisrcbin -> nvstreammux -> nvinfer (K-slot engine + plugin) -> nvtracker
+    -> PerCameraFilter (labels per generation, each camera's own classes) -> tiler -> nvdsosd -> nvv4l2h264enc -> mp4
 ```
 
-**External text** (prototype, `run_external.py`, `configs/external.txt`: `engine`, `text`, `classes`, optional `plugin` to override the one in the engine folder). A `baked` engine whose K class slots are filled at runtime by the exporter's TensorRT plugin (manifest `classes.external`, labels `slot0..`): the app loads the plugin `.so` from the engine folder before `nvinfer` reads the engine, encodes the classes with the `text` engine folder's text encoder and calls the plugin's `set` on every config change. The engine writes the generation of the features it read into `class` (`generation`), and the app keeps the labels and camera filter of each generation, so a detection is named from the classes it was computed with, as in `run_text.py`. Stock `nvinfer`, baked speed (2 cameras, interval 0: 13.6 vs 13.8 fps), classes seen before switch in about 0.5 s, new ones in about 8 s, no stall.
-
-Both write their `nvinfer` config to `output/nvinfer/` from the manifest. For `baked` the parser (`OvdParseBoxesMasks`, or `OvdParseBoxes` for an engine without masks) keeps detections over the score threshold, runs NMS within each class, and resamples each mask bilinearly over its box; `run_text.py` does the same in `head.py`.
+Both write their `nvinfer` config to `output/nvinfer/` from the manifest. The parser (`OvdParseBoxesMasks`, or `OvdParseBoxes` for an engine without masks) keeps detections over the score threshold, runs NMS within each class, and resamples each mask bilinearly over its box.
 
 ## Configs
 
@@ -169,18 +158,16 @@ urls =
     rtsp://user:pass@192.168.1.10:554
     rtsp://user:pass@192.168.1.11:554
 
+[model]
+engine = /path/to/engines/sam3_672_text4
+conf = 0.4
+keep_text_encoder = false
+
 [cam0]
-prompt = forklift, person
+classes = forklift, person
 
 [cam1]
-prompt = spilled liquid on the floor
-
-[model]
-engine = /path/to/engines/sam3_672_text
-conf = 0.3
-masks = true
-cuda_graph = true
-keep_text_encoder = false
+classes = spilled liquid on the floor
 
 [pipeline]
 width = 1280
@@ -195,11 +182,11 @@ run_seconds = 60
 | `engines` | baked: the folder holding engine folders (each with `manifest.json`), relative to the config file |
 | `model`, `size` | baked, optional: only engines with this manifest `model` / input size (`S` or `WxH`) |
 | `engine` | text: the engine folder, relative to the config file |
+| `plugin` | text, optional: another build of the plugin library instead of the one in the engine folder |
 | `conf` | score threshold |
-| `masks` | default `true`: draw instance masks (`false` is faster; baked: the parser skips them) |
-| `cuda_graph` | text, default `true`: one CUDA graph per row count for the head |
+| `masks` | baked, default `true`: draw instance masks (`false` is faster: the parser skips them) |
 | `keep_text_encoder` | text, default `false`: keep the text encoder engine (711 MB) loaded; `false` loads it only when a new class appears |
-| `classes` / `prompt` | comma-separated class names; under `[model]` the fallback (baked), under `[camN]` that camera's; text: an empty prompt is prompt-free, one learned `object` slot (`prompts/object.pt`) that finds objects of any class |
+| `classes` | comma-separated class names; under `[model]` the fallback, under `[camN]` that camera's; text: empty is prompt-free, one learned `object` slot (`prompts/object.pt`) that finds objects of any class |
 | `width` / `height` | pipeline resolution, every source is scaled to it |
 | `infer_interval` | infer every N+1 frames, the tracker fills the rest (masks are drawn on inferred frames only) |
 | `run_seconds` | stop after N seconds; 0 = until Ctrl+C |
@@ -219,14 +206,13 @@ Do not commit a config that holds camera credentials.
 ```
 deepstream-ovd/
 ├── run_baked.py      # pipeline for class mode baked
-├── run_text.py       # pipeline for class mode text
-├── run_external.py   # prototype: baked engine with external text (plugin), live classes in stock nvinfer
+├── run_text.py       # pipeline for class mode text (plugin slots, live classes)
 ├── engines.py        # reads manifest.json (ovd/1, ovd/2), picks baked engines, writes the nvinfer configs
-├── head.py           # text: TensorRT wrapper, the head engine with CUDA graphs, NMS, mask resampling
 ├── text_encoder.py   # text: Hugging Face tokenizer + text-encoder engine, loaded on demand
 ├── colors.py         # box and mask colour per object: hue from the class, shade from the track
 ├── configs/          # baked.txt, text.txt, tracker.yml (NvSORT)
-├── parser/           # ovd_parser.cpp (baked parser), ovd_none.cpp (text: stub parser), test_parser.cpp, stub/ (header stand-in for the test)
+├── prompts/          # object.pt, the learned prompt-free embedding
+├── parser/           # ovd_parser.cpp (the parser), test_parser.cpp, stub/ (header stand-in for the test)
 ├── setup/            # trt11.sh (DeepStream 9.2 for TensorRT 11 + Python 3.14), env.sh, the patch scripts
 ├── test/             # rtsp_serve.py: fake RTSP cameras
 └── output/           # videos, nvinfer configs (not in git)
