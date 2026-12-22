@@ -7,7 +7,6 @@
 - 2026-12-23: the new `sam3_672_text4` runs only the slots in use (143 / 159 / 188 ms per image for 1 / 2 / 3-4 classes). Checked here with 2 file sources and live changes 1 -> 2 -> 4 -> 1 classes, no code change.
 
 ## Next
-- Contract: `input.width`/`height` are optional fields added to `ovd/1` without a bump; bump or keep (user).
 - Real cameras; TensorRT 11.5 rebuild of `setup/trt11.sh` from scratch (the shared build was made against 11.4 headers and runs on 11.5).
 
 ## Stuck
