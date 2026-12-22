@@ -6,7 +6,7 @@ CONTRACTS = {"baked": "ovd/1", "text": "ovd/2"}
 ROOT = Path(__file__).resolve().parent
 PLUGIN = ROOT / "parser" / "libovd_parser.so"
 INFER_DIR = ROOT / "output" / "nvinfer"
-SCALING_FILTER = 1
+SCALING_FILTER = 3
 
 
 def norm(name):
