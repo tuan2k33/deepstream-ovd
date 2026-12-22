@@ -46,7 +46,6 @@ rm -f "$B/gst-registry.bin"
 fi
 
 g++ -shared -fPIC -O2 -std=c++17 -o "$ROOT/parser/libovd_parser.so" "$ROOT/parser/ovd_parser.cpp" -I"$D/includes" -I/usr/local/cuda/include
-g++ -shared -fPIC -O2 -std=c++17 -o "$ROOT/parser/libovd_none.so" "$ROOT/parser/ovd_none.cpp" -I"$D/includes"
 
 cd "$ROOT" && source setup/env.sh
 ldd -r "$D/lib/libnvds_infer.so" "$D/lib/libnvds_nvmultiobjecttracker.so" | grep -E "not found|undefined" && exit 1

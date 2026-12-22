@@ -5,7 +5,6 @@ from pathlib import Path
 CONTRACTS = {"baked": "ovd/1", "text": "ovd/2"}
 ROOT = Path(__file__).resolve().parent
 PLUGIN = ROOT / "parser" / "libovd_parser.so"
-NONE_PLUGIN = ROOT / "parser" / "libovd_none.so"
 INFER_DIR = ROOT / "output" / "nvinfer"
 SCALING_FILTER = 1
 
@@ -116,33 +115,3 @@ pre-cluster-threshold={conf}
 """)
     return str(path)
 
-
-def write_backbone_config(m, batch_size):
-    INFER_DIR.mkdir(parents=True, exist_ok=True)
-    path = INFER_DIR / (os.path.basename(m["folder"]) + "_backbone.txt")
-    inp = m["input"]
-    W, H = input_wh(inp)
-    mean = inp["mean"]
-    color = {"RGB": 0, "BGR": 1}[inp.get("color", "RGB")]
-    path.write_text(f"""\
-[property]
-gpu-id=0
-model-engine-file={os.path.join(m['folder'], m['backbone']['engine'])}
-batch-size={batch_size}
-net-scale-factor={inp['scale']}
-offsets={mean};{mean};{mean}
-model-color-format={color}
-infer-dims=3;{H};{W}
-maintain-aspect-ratio=0
-scaling-filter={SCALING_FILTER}
-network-mode=2
-process-mode=1
-network-type=0
-parse-bbox-func-name=OvdParseNone
-custom-lib-path={NONE_PLUGIN}
-num-detected-classes=1
-output-tensor-meta=1
-disable-output-host-copy=1
-gie-unique-id=1
-""")
-    return str(path)

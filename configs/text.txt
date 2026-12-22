@@ -3,18 +3,17 @@ urls =
     rtsp://cam0
     rtsp://cam1
 
+[model]
+engine = ../../SAM3-Edge/weight/sam3_672_text4
+classes = person, car
+conf = 0.4
+keep_text_encoder = false
+
 [cam0]
-prompt = bus, truck
+classes = person
 
 [cam1]
-prompt = car, person
-
-[model]
-engine = ../../SAM3-Edge/weight/sam3_672_text
-conf = 0.3
-masks = true
-cuda_graph = true
-keep_text_encoder = false
+classes = car
 
 [pipeline]
 width = 1280
