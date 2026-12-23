@@ -1,5 +1,15 @@
 # SPRINT (2026-12-23)
 
+## Goal
+
+(nháp, chờ user xác nhận)
+
+With the plugin-slot `text` mode (`ovd/2`) in place: real cameras, and a from-scratch rebuild of `setup/trt11.sh` on TensorRT 11.5.
+
+## Done when
+
+(chờ user điền)
+
 ## Doing
 - `ovd/2` is now the plugin-slot `text` mode (`run_text.py`, engine `sam3_672_text4`, shared encoder `sam3_text_encoder/`). Checked: `output/textcheck/` (2 file cameras, cam1 prompt-free, a live class change).
 - Earlier checks still valid for `run_baked.py`: files and fake RTSP, a non-square engine (`infer-dims=3;672;1344`; SAM3-Edge now exports square ones only). `masks = false` for baked: masks cost 0.5-2% at these speeds.
